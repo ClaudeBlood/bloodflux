@@ -118,7 +118,7 @@ test "older and newer stop at the ends, and settings come back" {
 }
 
 test "what a byte means survives the pipe" {
-    for k in [Knock.News, .Typed, .Here, .Leave, .Theme, .New, .Paint, .Stop, .Save, .Copy, .Reuse, .Older, .Newer, .Prompt, .Klein, .ZImage, .Get, .Home, .Problem, .Sponsor] {
+    for k in KNOCKS {
         assert Knock.of(k.code()) == k
     }
 }
@@ -201,4 +201,18 @@ test "a model that is not on this Mac is downloaded before it paints" {
     after(mut s, [.Halt])
     let .Some(f) = s.fetch else { assert false; return }
     assert f.stopping && f.model == .ZImage
+}
+
+test "a newer version is offered, and only who asks hears that there is none" {
+    let s = State { pipe: 0, version: "0.1.0" }
+    s.learn("0.1.0", .None, false)
+    s.learn("", .Some("no network"), false)
+    assert s.newer is .None && s.wishes.is_empty()
+    s.learn("0.2.0", .None, false)
+    assert s.newer == .Some("0.2.0") && s.wishes.is_empty()
+    // What is known stays known when a later check does not get through.
+    s.learn("", .Some("no network"), true)
+    assert s.newer == .Some("0.2.0") && s.wishes[0] is .Answer { .. }
+    after(mut s, [.Update])
+    assert s.wishes[1] is .Update
 }

@@ -11,9 +11,13 @@ priv fn shell(s: State, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
 
 /// The menu items that only sometimes make sense.
 @derive(Copy)
-priv struct Menus { fresh: Id, get: Id, paint: Id, stop: Id, save: Id, copy: Id, reuse: Id, older: Id, newer: Id, models: [Id; 2] }
+priv struct Menus { fresh: Id, get: Id, paint: Id, stop: Id, save: Id, copy: Id, reuse: Id, older: Id, newer: Id, watch: Id, models: [Id; 2] }
 
 priv fn add_menus(hub: Id) -> Option<Menus> needs { Mac } {
+    let own = add_to_first_menu(hub, [
+        Entry { name: "Check for Updates…", code: .Check }
+        Entry { name: "Check for Updates Automatically", code: .Watch }
+    ])
     let file = add_menu(hub, "File", 1, [
         Entry { name: "New", key: "n", code: .New }
         Entry { name: "Save Picture…", key: "s", code: .Save }
@@ -37,8 +41,8 @@ priv fn add_menus(hub: Id) -> Option<Menus> needs { Mac } {
         Entry { name: "Report a Problem…", code: .Problem }
         Entry { name: "Sponsor BloodFlux", code: .Sponsor, apart: true }
     ])
-    if file.len() < 3 || picture.len() < 5 || model.len() < 3 { return .None }
-    .Some(Menus { fresh: file[0], get: model[2], paint: picture[0], stop: picture[1], save: file[1], copy: file[2], reuse: picture[2], older: picture[3], newer: picture[4], models: [model[0], model[1]] })
+    if own.len() < 2 || file.len() < 3 || picture.len() < 5 || model.len() < 3 { return .None }
+    .Some(Menus { fresh: file[0], get: model[2], paint: picture[0], stop: picture[1], save: file[1], copy: file[2], reuse: picture[2], older: picture[3], newer: picture[4], watch: own[1], models: [model[0], model[1]] })
 }
 
 priv fn Menus.show(m: Menus, s: State) needs { Mac } {
@@ -51,6 +55,7 @@ priv fn Menus.show(m: Menus, s: State) needs { Mac } {
     for item in [m.save, m.copy, m.reuse] { Mac.set_enabled(item, shown) }
     Mac.set_enabled(m.older, n > 0 && at > 0)
     Mac.set_enabled(m.newer, at + 1 < n)
+    Mac.set_tick(m.watch, if s.watch { 1 } else { 0 })
     for i in 0..2 { Mac.set_tick(m.models[i], if i == place(s.model) { 1 } else { 0 }) }
 }
 
@@ -128,6 +133,7 @@ priv fn hear(mut s: State, mut r: ui.app.Runner<ui.app.Main, Msg>, hub: str, mov
             count(mut s, hub)
             if was is .Some(f) && f.model == s.model && s.has(s.model) { s.wishes.push(.Load { model: s.model }) }
         }
+        .Newest { version, why, asked } => s.learn(version, why, asked)
         .Failed { why } => {
             s.trouble = .Some(why)
             if s.busy is .Some(_) { s.busy = .None; hang_last(mut s, mut r) }
@@ -158,7 +164,7 @@ priv fn save(mut s: State, ix: u64) -> Option<str> needs { ui.desktop.Host, std.
     let chosen = ui.desktop.save_file(options) catch { e => return .Some("Not saved: ${reason(e)}") }
     let .Some(path) = chosen else { return .None }
     let bytes = png(s, ix) catch { e => return .Some("Not saved: ${std.text.show(e)}") }
-    std.sys.Fs.write(path, bytes) catch { std.sys.IoError { .. } => return .Some("Not saved: that place cannot be written to") }
+    std.sys.Fs.write_atomic(path, bytes) catch { std.sys.IoError { .. } => return .Some("Not saved: that place cannot be written to") }
     s.pieces[ix].saved = .Some(path)
     .Some("Saved")
 }
@@ -169,11 +175,22 @@ priv fn copy(s: State, ix: u64) -> str needs { ui.desktop.Host } {
     "Copied"
 }
 
-priv const HOME: str = "https://github.com/CyrisXD/bloodflux"
-
 /// Opens a page in the browser.
 priv fn visit(mut s: State, page: str) needs { ui.desktop.Host } {
     ui.desktop.open_url(page) catch { e => s.trouble = .Some("The page did not open: ${reason(e)}") }
+}
+
+priv const NEWEST: str = "$HOME/releases/latest"
+
+/// The answer to "Check for Updates…".
+priv fn answer(mut s: State, why: Option<str>) needs { ui.desktop.Host, Mac } {
+    if why is .Some(w) {
+        let _ = announce("Could not check for updates", capital(w), .None)
+    } else if s.newer is .Some(v) {
+        if announce("BloodFlux $v is out", "You have ${s.version}.", .Some("Open Download Page")) { visit(mut s, NEWEST) }
+    } else {
+        let _ = announce("You have the newest BloodFlux", "Version ${s.version}", .None)
+    }
 }
 
 /// Everything the window asked for that needs more than its own state.
@@ -207,6 +224,8 @@ priv fn grant(mut s: State, mut r: ui.app.Runner<ui.app.Main, Msg>, d: Desk, pro
                         ui.desktop.reveal_file(path) catch { e => s.said = .Some("Not shown: ${reason(e)}") }
                     }
                 }
+                .Update => visit(mut s, NEWEST)
+                .Answer { why } => answer(mut s, why)
                 .Listen => {
                     let n = Mac.read_fd(s.pipe, mut codes, 64)
                     for i in 0..std.num.max(n, 0).to_u64() {
@@ -231,6 +250,8 @@ priv fn grant(mut s: State, mut r: ui.app.Runner<ui.app.Main, Msg>, d: Desk, pro
                             .Home => { visit(mut s, HOME); .None }
                             .Problem => { visit(mut s, "$HOME/issues"); .None }
                             .Sponsor => { visit(mut s, "https://github.com/sponsors/CyrisXD"); .None }
+                            .Check => { let _ = d.checks.try_send(true); .None }
+                            .Watch => { s.watch = !s.watch; set_watches(s.watch); .None }
                         }
                         if msg is .Some(m) { let _ = r.send(mut s, ui.app.MAIN, m, update) }
                     }
@@ -245,7 +266,8 @@ priv fn grant(mut s: State, mut r: ui.app.Runner<ui.app.Main, Msg>, d: Desk, pro
 priv fn run(d: Desk, pipe: i32) -> u8 needs { ui.WindowHost, ui.desktop.Host, Mac, std.sys.Fs } {
     let r = ui.app.Runner.open<ui.app.Main, Msg>()
     defer r.close()
-    let s = State { pipe, dark: system_is_dark() }
+    let s = State { pipe, dark: system_is_dark(), version: own_version(), watch: watches() }
+    if s.watch { let _ = d.checks.try_send(false) }
     count(mut s, d.hub)
     // The first one that is here, or else the first.
     for model in bloodflux.MODELS { if s.has(model) { s.model = model; s.steps = model.steps(); s.wishes.push(.Load { model }); break } }
@@ -276,17 +298,20 @@ pub fn main() -> u8 {
     provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Live, Mac, bloodflux.Mtl, bloodflux.Disk, bloodflux.Unix, std.tasks.PoolTasks } {
         let ends: [i32; 2] = [0, 0]
         if Mac.pipe(mut ends) != 0 { return 1 }
-        let d = Desk { jobs: std.sync.Channel.new<Job>(0), news: std.sync.Channel.new<News>(0), stop: std.sync.Atomic.new(0u64), want: std.sync.Atomic.new(0u64), wanted: std.sync.Channel.new<bloodflux.Model>(0), fetch: bloodflux.Fetch.new(), pipe: ends[1], hub: bloodflux.hub_folder(), site: bloodflux.hub_site() }
+        let d = Desk { jobs: std.sync.Channel.new<Job>(0), news: std.sync.Channel.new<News>(0), stop: std.sync.Atomic.new(0u64), want: std.sync.Atomic.new(0u64), checks: std.sync.Channel.new<bool>(0), wanted: std.sync.Channel.new<bloodflux.Model>(0), fetch: bloodflux.Fetch.new(), pipe: ends[1], hub: bloodflux.hub_folder(), site: bloodflux.hub_site() }
         scope {
             let work = fork { studio(d) }
             let load = fork { porter(d) }
+            let look = fork { scout(d) }
             let status = run(d, ends[0])
             // A step under way cannot be called off, and nothing is left to wait for.
             Mac.leave(status.to_i32())
             std.sync.Channel.close(d.jobs)
             std.sync.Channel.close(d.wanted)
+            std.sync.Channel.close(d.checks)
             work.join_ok()
             load.join_ok()
+            look.join_ok()
         }
         d.close()
         0

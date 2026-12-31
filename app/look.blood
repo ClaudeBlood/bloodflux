@@ -225,7 +225,7 @@ priv fn share(b: Busy) -> f32 {
 }
 
 /// The command line's messages start small; a window's do not.
-priv fn capital(s: str) -> str {
+pub fn capital(s: str) -> str {
     if s.is_empty() || s.byte(0) < 'a' || s.byte(0) > 'z' { return s.clone() }
     let out = ""
     std.text.push_char(mut out, std.text.Char((s.byte(0) - 32).to_u32()))
@@ -277,6 +277,12 @@ priv fn brand(mut v: ui.View<Msg>, s: State, c: Colors) {
             v.decorative()
         }
         write(mut v, "name", "BloodFlux", 14.0, ui.FACE_SEMIBOLD, c.ink)
+        if s.newer is .Some(version) {
+            v.spacer("push", .Fill, .Fixed { pt: 1.0 })
+            let st = v.style(ui.Style { bg: .Some(c.accent), hover_bg: .Some(c.accent_hover), pressed_bg: .Some(c.accent_press), color: .Some(c.on_accent), radius: 7.0, pad: ui.Insets.xy(9.0, 0.0), font: ui.Font.aligned(12.0, ui.FACE_SEMIBOLD, .Center) })
+            v.button_box("update", "Update", .Hug, .Fixed { pt: 24.0 }, st, .Update)
+            v.describe_label("Get BloodFlux $version")
+        }
     }
 }
 

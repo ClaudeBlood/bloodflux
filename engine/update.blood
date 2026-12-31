@@ -1,0 +1,48 @@
+/// Looks for a newer BloodFlux.
+namespace bloodflux
+
+/// The three numbers of `0.2.0`; nothing if `v` is not like that.
+priv fn numbers(v: str) -> Option<[u64; 3]> {
+    let parts = v.split(".")
+    if parts.len() != 3 { return .None }
+    let out: [u64; 3] = [0; 3]
+    for i in 0..3 {
+        let n: Option<u64> = try std.num.parse_u64(parts[i])
+        let .Some(n) = n else { return .None }
+        out[i] = n
+    }
+    .Some(out)
+}
+
+/// Whether version `a` came after version `b`. What is not a version is never newer.
+pub fn is_newer(a: str, b: str) -> bool {
+    let (.Some(x), .Some(y)) = (numbers(a), numbers(b)) else { return false }
+    for i in 0..3 { if x[i] != y[i] { return x[i] > y[i] } }
+    false
+}
+
+/// `https://github.com/someone/something/releases/tag/v0.2.0` -> `0.2.0`; nothing if there is no version in it.
+pub fn version_in(address: str) -> Option<str> {
+    let mark = "/releases/tag/v"
+    let at = address.find(mark) catch { NotFound {} => return .None }
+    let v = address[at + mark.len()..address.len()].trim()
+    if numbers(v) is .None { .None } else { .Some(v) }
+}
+
+/// The version of the newest release of the GitHub project at `home`. GitHub's "latest" page sends browsers on to
+/// that release, and the address it sends them to says enough.
+pub fn newest_release(home: str) -> str needs { Unix } fails { Trouble } {
+    let c = Curl.start([
+        "curl", "--disable", "--silent", "--show-error", "--head", "--max-time", "20"
+        "--output", "/dev/null", "--write-out", "%{redirect_url}", "--", "$home/releases/latest"
+    ])?
+    let (said, piece): (std.bytes.Bytes, Vec<u8>) = (std.bytes.Bytes.new(), Vec.filled(1000, 0))
+    loop {
+        let .Some(n) = c.next(mut piece, 1000) else { continue }
+        if n == 0 { break }
+        said.push_bytes(piece[0..n])
+    }
+    let why = c.stop()
+    if version_in(said.to_str() ?? "") is .Some(v) { return v.clone() }
+    fail Trouble { why: if why.trim().is_empty() { "GitHub names no release" } else { why.trim() } }
+}

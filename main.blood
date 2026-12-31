@@ -50,7 +50,7 @@ priv fn paint(mut p: Painter, prompt: str, seed: u64, steps: u64, path: str) nee
     let (picture, t) = p.paint(prompt, seed, steps)?
     let done = seconds()
     let png = image.png_encode(picture) catch { _ => fail Trouble { why: "the picture cannot be saved as PNG" } }
-    std.sys.Fs.write(path, png)?
+    std.sys.Fs.write_atomic(path, png)?
     std.sys.Stdio.eprintln("$path: ${short(done - from)} s (text ${short(t.read)}, drawing ${short(t.draw)}, decoding ${short(t.decode)}), saved in ${short(seconds() - done)} s")
 }
 

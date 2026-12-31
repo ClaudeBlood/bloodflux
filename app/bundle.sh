@@ -4,6 +4,7 @@
 set -eu
 cd "$(dirname "$0")/.."
 app=BloodFlux.app
+version=$(sed -n 's/^    version: "\(.*\)"$/\1/p' package.blood)
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 blood build bloodflux.app.main -o "$app/Contents/MacOS/BloodFlux"
@@ -12,7 +13,7 @@ blood build bloodflux.app.main -o "$app/Contents/MacOS/BloodFlux"
 #     --minimum-deployment-target 26.0 --output-partial-info-plist /dev/null
 cp app/icon/Assets.car app/icon/BloodFlux.icns app/icon/logo.png "$app/Contents/Resources/"
 cp -R app/covers LICENSE LICENSE-MLX licenses "$app/Contents/Resources/"
-cat > "$app/Contents/Info.plist" <<'P'
+cat > "$app/Contents/Info.plist" <<P
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -24,7 +25,7 @@ cat > "$app/Contents/Info.plist" <<'P'
     <key>CFBundleIconFile</key><string>BloodFlux</string>
     <key>CFBundleIconName</key><string>BloodFlux</string>
     <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleShortVersionString</key><string>0.1.0</string>
+    <key>CFBundleShortVersionString</key><string>$version</string>
     <key>CFBundleVersion</key><string>1</string>
     <key>LSMinimumSystemVersion</key><string>26.0</string>
     <key>LSApplicationCategoryType</key><string>public.app-category.graphics-design</string>

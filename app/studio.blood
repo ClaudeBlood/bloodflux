@@ -21,6 +21,8 @@ pub enum News {
     Fetching { share: f32, words: str }
     /// A download ended: the model is there, or it was stopped, or `why` it did not work.
     Fetched { why: Option<str> }
+    /// The newest version there is, or `why` that is not known. `asked` is whether someone waits for the answer.
+    Newest { version: str, why: Option<str>, asked: bool }
 }
 
 /// Longest side of the little pictures in the strip, in pixels.
@@ -50,6 +52,8 @@ pub struct Desk {
     news: std.sync.Channel<News>
     stop: std.sync.Atomic<u64>
     want: std.sync.Atomic<u64>
+    /// Looks for a newer version; true when someone waits for the answer.
+    checks: std.sync.Channel<bool>
     /// Models to download, and how that goes.
     wanted: std.sync.Channel<bloodflux.Model>
     fetch: bloodflux.Fetch
@@ -63,6 +67,7 @@ pub struct Desk {
 pub fn Desk.close(move d: Desk) {
     std.sync.Channel.release(move d.jobs)
     std.sync.Channel.release(move d.news)
+    std.sync.Channel.release(move d.checks)
     std.sync.Channel.release(move d.wanted)
 }
 
@@ -147,5 +152,19 @@ pub fn porter(d: Desk) needs { bloodflux.Unix, Mac, std.sys.Fs, std.sys.Clock, s
             bloodflux.Trouble { why: w } => { why = .Some(w.clone()); false }
         }
         tell(d, .Fetched { why })
+    }
+}
+
+/// The project's page.
+pub const HOME: str = "https://github.com/CyrisXD/bloodflux"
+
+/// Looks for a newer version whenever the window asks, until the desk closes.
+pub fn scout(d: Desk) needs { bloodflux.Unix, Mac } {
+    loop {
+        let asked = d.checks.recv() catch { std.sync.ChannelClosed {} => return }
+        match try bloodflux.newest_release(HOME) {
+            .Ok(version) => tell(d, .Newest { version, why: .None, asked })
+            .Err(bloodflux.Trouble { why }) => tell(d, .Newest { version: "", why: .Some(why), asked })
+        }
     }
 }

@@ -45,6 +45,10 @@ pub enum Wish {
     Save
     Copy
     Reveal
+    /// The page to get the newer version from.
+    Update
+    /// Tells whoever asked whether there is a newer version; `why` if that is not known.
+    Answer { why: Option<str> }
     Listen
 }
 
@@ -70,6 +74,8 @@ pub enum Msg {
     Seed { change: ui.FieldChange }
     Hold
     Try { ix: u64 }
+    /// Get the newer version.
+    Update
     Knocked
     /// The cursor is in the prompt.
     Writing
@@ -87,6 +93,11 @@ pub const IDEAS: [(str, Shape); 3] = [
 pub struct State {
     pipe: i32
     dark: bool = false
+    /// Of this app, and of a newer one if there is one.
+    version: str = ""
+    newer: Option<str> = .None
+    /// Look for a newer one whenever the app opens.
+    watch: bool = true
     /// The prompt as it stands in the text view.
     typed: str = ""
     model: bloodflux.Model = .Klein
@@ -260,10 +271,18 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             s.wishes.push(.Write { text: s.typed.clone() })
             begin(mut s)
         }
+        .Update => s.wishes.push(.Update)
         .Knocked => s.wishes.push(.Listen)
         // Otherwise the seed box would go on showing its own.
         .Writing => cmds.focus(ui.Id.none())
     }
+}
+
+/// Takes in what the newest version is.
+pub fn State.learn(mut s: State, version: str, why: Option<str>, asked: bool) {
+    if why is .None { s.newer = if bloodflux.is_newer(version, s.version) { .Some(version.clone()) } else { .None } }
+    // Nobody wants to hear about a check they did not ask for.
+    if asked { s.wishes.push(.Answer { why: why.clone() }) }
 }
 
 /// `A red fox, in snow!` -> `a-red-fox-in-snow`: a file name from the first words of a prompt.

@@ -40,6 +40,16 @@ pub shareable extern service Mac {
     @objc_class("NSBundle") fn bundle_class() -> Id
     @objc("mainBundle") fn main_bundle(cls: Id) -> Id
     @objc("resourcePath") fn resources(b: Id) -> Option<Id>
+    @objc("objectForInfoDictionaryKey:") fn info(b: Id, key: Id) -> Option<Id>
+    @objc_class("NSUserDefaults") fn settings_class() -> Id
+    @objc("standardUserDefaults") fn settings(cls: Id) -> Id
+    @objc("boolForKey:") fn setting(d: Id, key: Id) -> bool
+    @objc("setBool:forKey:") fn set_setting(d: Id, on: bool, key: Id)
+    @objc_class("NSAlert") fn alert_class() -> Id
+    @objc("setMessageText:") fn set_message(a: Id, s: Id)
+    @objc("setInformativeText:") fn set_details(a: Id, s: Id)
+    @objc("addButtonWithTitle:") fn add_button(a: Id, s: Id) -> Id
+    @objc("runModal") fn ask(a: Id) -> i64
     @objc_class("NSApplication") fn app_class() -> Id
     @objc("sharedApplication") fn app(cls: Id) -> Id
     @objc("windows") fn windows(app: Id) -> Id
@@ -86,6 +96,8 @@ pub shareable extern service Mac {
     @objc_class("NSMenu") fn menu_class() -> Id
     @objc("new") fn make(cls: Id) -> Id
     @objc("mainMenu") fn main_menu(app: Id) -> Option<Id>
+    @objc("itemAtIndex:") fn item_at(m: Id, at: i64) -> Option<Id>
+    @objc("submenu") fn submenu(item: Id) -> Option<Id>
     @objc("setTitle:") fn set_title(o: Id, s: Id)
     @objc("insertItem:atIndex:") fn insert_item(m: Id, item: Id, at: i64)
     @objc("addItem:") fn add_item(m: Id, item: Id)
@@ -104,9 +116,9 @@ pub shareable extern service Mac {
 
 /// What a byte in the pipe says happened.
 @derive(Copy, Eq)
-pub enum Knock { News, Typed, Here, Leave, Theme, New, Paint, Stop, Save, Copy, Reuse, Older, Newer, Prompt, Klein, ZImage, Get, Home, Problem, Sponsor }
+pub enum Knock { News, Typed, Here, Leave, Theme, New, Paint, Stop, Save, Copy, Reuse, Older, Newer, Prompt, Klein, ZImage, Get, Home, Problem, Sponsor, Check, Watch }
 
-const KNOCKS: [Knock; 20] = [.News, .Typed, .Here, .Leave, .Theme, .New, .Paint, .Stop, .Save, .Copy, .Reuse, .Older, .Newer, .Prompt, .Klein, .ZImage, .Get, .Home, .Problem, .Sponsor]
+pub const KNOCKS: [Knock; 22] = [.News, .Typed, .Here, .Leave, .Theme, .New, .Paint, .Stop, .Save, .Copy, .Reuse, .Older, .Newer, .Prompt, .Klein, .ZImage, .Get, .Home, .Problem, .Sponsor, .Check, .Watch]
 
 pub fn Knock.code(k: Knock) -> u8 {
     for i in 0..KNOCKS.len() { if KNOCKS[i] == k { return i.to_u8() } }
@@ -168,6 +180,32 @@ pub struct Entry { name: str, key: str = "", mods: u64 = COMMAND, code: Knock, a
 pub const COMMAND: u64 = 1 << 20
 pub const SHIFT: u64 = 1 << 17
 
+priv fn make_item(hub: Id, e: Entry) -> Id needs { Mac } {
+    let item = Mac.make(Mac.item_class())
+    Mac.set_title(item, words(e.name))
+    Mac.set_key(item, words(e.key))
+    Mac.set_mods(item, e.mods)
+    Mac.set_target(item, hub)
+    Mac.set_action(item, Mac.selector(c"pick:"))
+    Mac.set_tag(item, e.code.code().to_i64())
+    item
+}
+
+/// Puts `entries` at the top of the menu with the app's own name, over a line, and returns the new items.
+pub fn add_to_first_menu(hub: Id, entries: [Entry]) -> Vec<Id> needs { Mac } {
+    let items: Vec<Id> = []
+    let .Some(bar) = Mac.main_menu(Mac.app(Mac.app_class())) else { return items }
+    let .Some(top) = Mac.item_at(bar, 0) else { return items }
+    let .Some(menu) = Mac.submenu(top) else { return items }
+    for i in 0..entries.len() {
+        let item = make_item(hub, entries[i])
+        Mac.insert_item(menu, item, i.to_i64())
+        items.push(item)
+    }
+    Mac.insert_item(menu, Mac.separator(Mac.item_class()), entries.len().to_i64())
+    items
+}
+
 /// Adds a menu as the bar's number `at`, and returns its items.
 pub fn add_menu(hub: Id, title: str, at: i64, entries: [Entry]) -> Vec<Id> needs { Mac } {
     let items: Vec<Id> = []
@@ -178,13 +216,7 @@ pub fn add_menu(hub: Id, title: str, at: i64, entries: [Entry]) -> Vec<Id> needs
     Mac.set_auto_enable(menu, false)
     for e in entries {
         if e.apart { Mac.add_item(menu, Mac.separator(Mac.item_class())) }
-        let item = Mac.make(Mac.item_class())
-        Mac.set_title(item, words(e.name))
-        Mac.set_key(item, words(e.key))
-        Mac.set_mods(item, e.mods)
-        Mac.set_target(item, hub)
-        Mac.set_action(item, Mac.selector(c"pick:"))
-        Mac.set_tag(item, e.code.code().to_i64())
+        let item = make_item(hub, e)
         Mac.add_item(menu, item)
         items.push(item)
     }
@@ -267,6 +299,31 @@ pub fn Prompt.leave(p: Prompt) needs { Mac } { let _ = Mac.focus(p.window, p.res
 pub fn resource_folder() -> str needs { Mac } {
     let .Some(path) = Mac.resources(Mac.main_bundle(Mac.bundle_class())) else { return "" }
     Mac.utf8(path).to_str() ?? ""
+}
+
+/// The version in the app's Info.plist; nothing when it does not run as an app.
+pub fn own_version() -> str needs { Mac } {
+    let .Some(v) = Mac.info(Mac.main_bundle(Mac.bundle_class()), words("CFBundleShortVersionString")) else { return "" }
+    Mac.utf8(v).to_str() ?? ""
+}
+
+/// Kept as what was turned off, so that it is on until someone does.
+priv const UNWATCHED: str = "NoUpdateCheck"
+
+/// Whether to look for a newer version when the app opens.
+pub fn watches() -> bool needs { Mac } { !Mac.setting(Mac.settings(Mac.settings_class()), words(UNWATCHED)) }
+
+pub fn set_watches(on: bool) needs { Mac } { Mac.set_setting(Mac.settings(Mac.settings_class()), !on, words(UNWATCHED)) }
+
+/// Says something in a panel of its own. With `offer` there is a button for that too; true if it was pressed.
+pub fn announce(message: str, details: str, offer: Option<str>) -> bool needs { Mac } {
+    let a = Mac.make(Mac.alert_class())
+    Mac.set_message(a, words(message))
+    Mac.set_details(a, words(details))
+    if offer is .Some(o) { let _ = Mac.add_button(a, words(o)) }
+    let _ = Mac.add_button(a, words(if offer is .Some(_) { "Later" } else { "OK" }))
+    // `NSAlertFirstButtonReturn`
+    Mac.ask(a) == 1000 && offer is .Some(_)
 }
 
 pub fn system_is_dark() -> bool needs { Mac } {
