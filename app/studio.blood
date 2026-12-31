@@ -1,0 +1,151 @@
+/// The part of the app that paints, on its own thread so that the window never waits.
+namespace bloodflux.app
+
+/// What the window asks of the studio.
+pub enum Job {
+    /// Get this model ready, as the next order will probably want it.
+    Load { model: bloodflux.Model }
+    Paint { order: Order }
+}
+
+/// What the studio tells the window.
+pub enum News {
+    /// This model is loaded.
+    Ready { model: bloodflux.Model }
+    /// The prompt is read and `done` steps are taken; `look` shows roughly what it will be.
+    Step { id: u64, done: u64, look: Option<image.Image> }
+    Done { order: Order, picture: image.Image, thumb: image.Image, seconds: f64 }
+    Stopped
+    Failed { why: str }
+    /// A download is this far, from 0 to 1.
+    Fetching { share: f32, words: str }
+    /// A download ended: the model is there, or it was stopped, or `why` it did not work.
+    Fetched { why: Option<str> }
+}
+
+/// Longest side of the little pictures in the strip, in pixels.
+const THUMB: u64 = 168
+
+/// `p` made smaller, each new pixel being the average of the old ones it covers.
+pub fn shrink(p: image.Image, longest: u64) -> image.Image requires p.w > 0 && p.h > 0 && longest > 0 {
+    let (w, h) = (p.w.to_u64(), p.h.to_u64())
+    let most = std.num.max(w, h)
+    if most <= longest { return p.clone() }
+    let (tw, th) = (std.num.max(w * longest / most, 1), std.num.max(h * longest / most, 1))
+    let out: Vec<u8> = Vec.with_capacity(tw * th * 4)
+    for y in 0..th { for x in 0..tw {
+        let (x0, x1, y0, y1) = (x * w / tw, (x + 1) * w / tw, y * h / th, (y + 1) * h / th)
+        let sum: [u64; 4] = [0; 4]
+        for j in y0..y1 { for i in x0..x1 { for c in 0..4 { sum[c] += p.pixels[(j * w + i) * 4 + c].to_u64() } } }
+        let n = (x1 - x0) * (y1 - y0)
+        for c in 0..4 { out.push(((sum[c] + n / 2) / n).to_u8()) }
+    } }
+    image.Image { w: tw.to_u32(), h: th.to_u32(), pixels: out }
+}
+
+/// The ways between the window and the two threads that work for it. `stop` is the last order that is no longer wanted,
+/// `want` the place in `bloodflux.MODELS` of the model picked last.
+pub struct Desk {
+    jobs: std.sync.Channel<Job>
+    news: std.sync.Channel<News>
+    stop: std.sync.Atomic<u64>
+    want: std.sync.Atomic<u64>
+    /// Models to download, and how that goes.
+    wanted: std.sync.Channel<bloodflux.Model>
+    fetch: bloodflux.Fetch
+    pipe: i32
+    /// Folder of the downloaded models.
+    hub: str
+    /// Where they come from.
+    site: str
+}
+
+pub fn Desk.close(move d: Desk) {
+    std.sync.Channel.release(move d.jobs)
+    std.sync.Channel.release(move d.news)
+    std.sync.Channel.release(move d.wanted)
+}
+
+priv fn tell(d: Desk, move n: News) needs { Mac } {
+    let _ = d.news.try_send(move n)
+    knock(d.pipe, Knock.News.code())
+}
+
+priv fn paint(d: Desk, mut p: bloodflux.Painter, o: Order) needs { bloodflux.Mtl, Mac } fails { bloodflux.Trouble } {
+    let from = std.perf.now_ns()
+    let (w, h) = size_of(o.shape, o.scale)
+    p.resize(w, h)?
+    let s = p.start(o.prompt, o.seed, o.steps)?
+    tell(d, .Step { id: o.id, done: 0, look: .None })
+    while !s.done() {
+        if d.stop.load(.Acquire) >= o.id { tell(d, .Stopped); return }
+        p.step(mut s)?
+        tell(d, .Step { id: o.id, done: s.next, look: .Some(p.glimpse(s)) })
+    }
+    if d.stop.load(.Acquire) >= o.id { tell(d, .Stopped); return }
+    let picture = p.develop(mut s)?
+    let seconds = (std.perf.now_ns() - from).to_f64() / 1.0e9
+    let thumb = shrink(picture, THUMB)
+    tell(d, .Done { order: o.clone(), picture, thumb, seconds })
+}
+
+/// Loads `model` into the painter, or into a new one if there is none yet. True when it is ready.
+priv fn load(d: Desk, mut p: Option<bloodflux.Painter>, model: bloodflux.Model) -> bool needs { bloodflux.Mtl, bloodflux.Disk, Mac, std.sys.Fs, std.tasks.Tasks } {
+    let why: Option<str> = .None
+    let old = std.mem.take(mut p)
+    match (model.find(d.hub), move old) {
+        (.None, old) => { why = .Some("${model.name()} is not on this Mac"); p = old }
+        (.Some(at), .Some(painter)) => {
+            let same = move painter
+            same.change(model, at) catch { bloodflux.Trouble { why: w } => { why = .Some(w.clone()) } }
+            p = .Some(move same)
+        }
+        (.Some(at), .None) => {
+            match try bloodflux.Painter.open(model, at, 1024, 1024) {
+                .Ok(new) => { p = .Some(new) }
+                .Err(bloodflux.Trouble { why: w }) => { why = .Some(w) }
+            }
+        }
+    }
+    if why is .Some(w) { tell(d, .Failed { why: w.clone() }); return false }
+    tell(d, .Ready { model })
+    true
+}
+
+/// The place of `m` in `bloodflux.MODELS`.
+pub fn place(m: bloodflux.Model) -> u64 {
+    for i in 0..bloodflux.MODELS.len() { if bloodflux.MODELS[i] == m { return i } }
+    0
+}
+
+/// Does what the window asks until the desk closes. A model that does not load is tried again with the
+/// next order.
+pub fn studio(d: Desk) needs { bloodflux.Mtl, bloodflux.Disk, Mac, std.sys.Fs, std.tasks.Tasks } {
+    let p: Option<bloodflux.Painter> = .None
+    loop {
+        let job = d.jobs.recv() catch { std.sync.ChannelClosed {} => return }
+        match job {
+            // Not if another model was picked since.
+            .Load { model } => { if d.want.load(.Acquire) == place(model) { let _ = load(d, mut p, model) } }
+            .Paint { order } => {
+                if !load(d, mut p, order.model) { continue }
+                let .Some(old) = std.mem.take(mut p) else { continue }
+                let painter = move old
+                paint(d, mut painter, order) catch { bloodflux.Trouble { why } => tell(d, .Failed { why: why.clone() }) }
+                p = .Some(move painter)
+            }
+        }
+    }
+}
+
+/// Downloads the models the window asks for, until the desk closes.
+pub fn porter(d: Desk) needs { bloodflux.Unix, Mac, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    loop {
+        let model = d.wanted.recv() catch { std.sync.ChannelClosed {} => return }
+        let why: Option<str> = .None
+        let _ = model.download(d.hub, d.site, d.fetch) { p, total => tell(d, .Fetching { share: (p.got.to_f64() / total.to_f64()).to_f32(), words: p.words(total) }) } catch {
+            bloodflux.Trouble { why: w } => { why = .Some(w.clone()); false }
+        }
+        tell(d, .Fetched { why })
+    }
+}

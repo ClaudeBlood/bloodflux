@@ -1,0 +1,48 @@
+/// The painter models to choose from.
+namespace bloodflux
+
+@derive(Copy, Eq)
+pub enum Model { Klein, ZImage }
+
+pub const MODELS: [Model; 2] = [.Klein, .ZImage]
+
+pub fn Model.name(m: Model) -> str { match m { .Klein => "FLUX.2 klein", .ZImage => "Z-Image Turbo" } }
+
+/// What the command line calls it.
+pub fn Model.word(m: Model) -> str { match m { .Klein => "klein", .ZImage => "z-image" } }
+
+/// Its place on Hugging Face.
+pub fn Model.repo(m: Model) -> str { match m { .Klein => "black-forest-labs/FLUX.2-klein-4B", .ZImage => "Tongyi-MAI/Z-Image-Turbo" } }
+
+/// The steps it is made for.
+pub fn Model.steps(m: Model) -> u64 { match m { .Klein => 4, .ZImage => 8 } }
+
+/// How noisy the picture is before each of `steps` steps, from 1 (only noise) down to 0.
+pub fn Model.levels(m: Model, steps: u64, tokens: u64) -> Vec<f32> requires steps > 0 {
+    match m { .Klein => noise_levels(steps, tokens), .ZImage => even_levels(steps) }
+}
+
+/// FLUX.2: bigger pictures (`tokens`) stay noisy for longer. The constants are the model's own.
+pub fn noise_levels(steps: u64, tokens: u64) -> Vec<f32> requires steps > 0 {
+    let n = tokens.to_f64()
+    let late = 0.00016927 * n + 0.45666666
+    let mu = if tokens > 4300 { late } else {
+        let slope = (late - (8.73809524e-05 * n + 1.89833333)) / 190.0
+        slope * steps.to_f64() + late - 200.0 * slope
+    }
+    shifted(steps, std.f64.exp(mu))
+}
+
+/// Z-Image: the same for every size.
+pub fn even_levels(steps: u64) -> Vec<f32> requires steps > 0 { shifted(steps, 3.0) }
+
+/// Even steps from 1 to 0, held back at the noisy end by `shift`.
+priv fn shifted(steps: u64, shift: f64) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for i in 0..steps {
+        let t = 1.0 - i.to_f64() / steps.to_f64()
+        out.push((shift / (shift + 1.0 / t - 1.0)).to_f32())
+    }
+    out.push(0.0)
+    out
+}

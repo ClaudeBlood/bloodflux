@@ -1,0 +1,93 @@
+/// A rough look at a picture that is still being painted, for almost no work: each latent pixel
+/// becomes one coloured pixel, an eighth of the picture's size, without running the decoder.
+namespace bloodflux
+
+/// FLUX.2: how much each of 32 channels of a latent pixel and its 8 neighbours (row by row) adds to red,
+/// green and blue, as signed bytes. Fitted by least squares to 16 of the model's own pictures.
+const TINTS: str = r"
+01ff0004030703fd04fb12310a050400fdfcfe0500030104d5e1f3050203fcfdfef6faff050204fdfdfefafb00ee0500
+00ff02040202fc01060df3ff04030307ff060207feffff01fc000306050102fe020a01ffffff020501fffdfbfefffd00
+01ff00040308fbf801031e410603fefefbfbfa05fcfe0002cce0fd050102000101fefeff020102fffdfcf8f8fdf10a05
+fcfdff040101fdfe020df2fc03020203ff04040900030204fdfefd060500fef8fc130b07fafbfc020200000000fdfbfe
+fffcff01030901fe050717300602fffdfeffff0500050305d6e6ff080203fe0001f3fa00040408fefe01fcfd03f00905
+ffff020704030004060bf2fffeff010600060105fbfefe0101fefb04040002fbfd060000010000fffefe01ff01fdfcfe
+060304020108fffa01071f40080201fffbf9ff08fefdfe03ccdcfd040000fdfcfef9fdfc0101ff040100fbfbfdec0404
+010103060501faff010cf2fd04040406ff03030901040306f8fe00050603fdf8ff110808fafbfb05030100fefe01fefc
+050402fffe07f1f40538597f0901fffaf7f6ea0bedfafc0186a4d602fcfcfb00ff14fcdc060006070202f5f6f5ec0506
+000101070402fbfafc14fc04030304040101050902070708fafeff040604fdf6fc181409fbf8fefd040803010505fffb
+03ff0201030bfff9020c1b320602fefdfdfdfd06fc010102cde40c04ff00fe0002f8fe01030203050100fcfafff30c0a
+0301030a0702ff00020bf3fe000000050003ff05fc020204fff8f5050703fef7f90f080dfffffcff000202000200fcfb
+fdfbfffffe0706000408182d06040101fefa000602010103d8e500030101fefdfff3faff020102fffe00ffff01ed0300
+000005070705fe04050cf30401010205fd000006fe00fefffe020001050301fd0201fb000403030200fe00fcfe01fffa
+fefd01fe000b01fb010a1d31080302fffbf9fd06fdfdfd01c6e00602feffff0002fcffff020102040102fdfbfdef0501
+000002040302fd00fe0df6040100ff04ff00010700020202fefdfc01050200f9fe08030a0002000101000401040300fb
+fdfdffff010b02fc01101b2a080501ff00fe010703040204dcef0f040101ffff02f4fc03030205fffeff00ff02f00804
+ff00040706050005040df80803010105ff00fd02fb01ff0200faf6ff040202fafefdfb03060502fffdfe02fe000000fc
+"
+const TINT_SCALE: f32 = 0.00033847
+const TINT_START: [f32; 3] = [0.48333, 0.47798, 0.43758]
+
+/// The same for Z-Image's 16 channels, straight from the latents.
+const Z_TINTS: str = r"
+f5f3f2090705030003fcf8f8fd000203080a0a04fe06060afefefa03fafbf8fdfdfc0204fd0208080c0a03feff00fffb
+f4ff0901071407fc0203fc07070e05030bff0d04020df5eff20214f8fef7fafd0909fef8fd080cf80c1703fd04f6fb06
+f7f4f2070904fd0004fdf6f4f900040305070c050a0d0714f5f6f0f6fdfbf8f3fd040609f200fffd0605fe0200020403
+f3f1f711090c12f4fb0dff03f80910f2061c04060904f6f2eff00d1404e1fb03edff0c0ffd0815f509eff5f105fe0207
+fa2e5929406925cfd2fa1b3e523e1fe8fff4376576c6c6c6e9196f5125c90f3f30673c2a4948488ddab5efc5d781a3bf
+e7fb0d0b0d0a15fd05e7f5f604fff50109fd0b0e130c05fdf7f4fc110ad9f2fbf803fe0a04fcf6071aea05f2040401fe
+f8f7f501fef70202fcfbf8f6fdfdfc050709fc060708ff06fefbf0fbfcfff6f90402fdf502010f080709f40004fe02ff
+f3f8f004060413fcf8fafdf1f1ebe7ff0b15091306f7fa02f7fbfc0100eaf50308060813060623eafcfd07fbfcfd05ff
+f5f4ee0200fdfafb00fffbf1fafd01fcfe060604080b060400fcf0f5fcfdf3f8f8fc0103fefe06fe050bfffc01050501
+"
+const Z_TINT_SCALE: f32 = 0.00036323
+const Z_TINT_START: [f32; 3] = [0.515, 0.50512, 0.49107]
+
+priv fn read_tints(text: str, scale: f32) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(text.len() / 2)
+    let (high, first) = (0i32, true)
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c == '\n' { continue }
+        let digit = if c <= '9' { c - '0' } else { c - 'a' + 10 }.to_i32()
+        if first { high = digit } else {
+            let n = high * 16 + digit
+            out.push((if n > 127 { n - 256 } else { n }).to_f32() * scale)
+        }
+        first = !first
+    }
+    out
+}
+
+/// `latents` are `w` by `h` tokens; those of klein are in the decoder's units already. The picture
+/// is twice as wide and high as that.
+pub fn glimpse(latents: [f32], w: u64, h: u64, model: Model) -> image.Image requires latents.len() >= w * h * 4 * channels(model) && w > 0 && h > 0 {
+    let k = channels(model)
+    let (tints, start) = match model { .Klein => (read_tints(TINTS, TINT_SCALE), TINT_START), .ZImage => (read_tints(Z_TINTS, Z_TINT_SCALE), Z_TINT_START) }
+    let (pw, ph) = (2 * w, 2 * h)
+    // The four quarters of a token side by side -> rows of pixels with `k` channels each.
+    let flat: Vec<f32> = Vec.filled(pw * ph * k, 0.0f32)
+    for y in 0..ph { for x in 0..pw {
+        let (from, quarter, to) = ((y / 2 * w + x / 2) * 4 * k, (y % 2) * 2 + x % 2, (y * pw + x) * k)
+        for c in 0..k { flat[to + c] = latents[from + match model { .Klein => c * 4 + quarter, .ZImage => quarter * k + c }] }
+    } }
+    let pixels: Vec<u8> = Vec.with_capacity(pw * ph * 4)
+    for y in 0..ph { for x in 0..pw {
+        let sum = start
+        for j in 0..9 {
+            // Past the edge, the edge repeats.
+            let ny = std.num.min(std.num.max(y + j / 3, 1) - 1, ph - 1)
+            let nx = std.num.min(std.num.max(x + j % 3, 1) - 1, pw - 1)
+            let (at, t) = ((ny * pw + nx) * k, j * k * 3)
+            for c in 0..k {
+                let v = flat[at + c]
+                for rgb in 0..3 { sum[rgb] += v * tints[t + c * 3 + rgb] }
+            }
+        }
+        for rgb in 0..3 { pixels.push(std.f32.round(std.num.clamp(sum[rgb], 0.0, 1.0) * 255.0).to_u8()) }
+        pixels.push(255)
+    } }
+    image.Image { w: pw.to_u32(), h: ph.to_u32(), pixels }
+}
+
+/// Channels of a latent pixel.
+pub fn channels(model: Model) -> u64 { match model { .Klein => 32, .ZImage => 16 } }

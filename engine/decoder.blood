@@ -1,0 +1,268 @@
+/// The picture decoder: turns latents into pixels.
+namespace bloodflux
+
+/// A convolution from `k` to `n` channels.
+@derive(Copy)
+struct Conv { w: Buf, b: Buf, n: u64, k: u64 }
+
+@derive(Copy)
+struct Norm { w: Buf, b: Buf, k: u64 }
+
+@derive(Copy)
+struct Residual { n1: Norm, c1: Conv, n2: Norm, c2: Conv, skip: Option<Conv> }
+
+/// FLUX.2 stores its latents evened out: what undoes that, and a layer that mixes their channels.
+@derive(Copy)
+struct Before { mean: Buf, var: Buf, mix: Conv }
+
+pub struct Decoder {
+    /// Only FLUX.2 has it.
+    before: Option<Before>
+    first: Conv
+    mid: [Residual; 2]
+    look: Norm
+    q: Conv
+    k: Conv
+    v: Conv
+    out: Conv
+    /// Three per level.
+    residuals: Vec<Residual>
+    /// After the first three levels.
+    grow: Vec<Conv>
+    last_norm: Norm
+    last: Conv
+}
+
+/// Channels of the four levels, from small and deep to full size.
+const LEVELS: [u64; 4] = [512, 512, 256, 128]
+/// Query rows per pass of the decoder's attention.
+const LOOK_ROWS: u64 = 2048
+
+/// The decoder's GPU memory for one picture size.
+pub struct Easel {
+    w: u64
+    h: u64
+    x: Buf
+    y: Buf
+    framed: Buf
+    sums: Buf
+    norm: Buf
+    q: Buf
+    k: Buf
+    v: Buf
+    scores: Buf
+    pixels: Buf
+}
+
+/// The picture between two layers: its size and channels.
+@derive(Copy)
+priv struct Shape { w: u64, h: u64, k: u64 }
+
+priv fn Shape.args(s: Shape) -> Args { Args { w: s.w.to_u32(), h: s.h.to_u32(), k: s.k.to_u32(), m: (s.w * s.h).to_u32() } }
+
+/// Weights for a 3 by 3 convolution (`side` 3) or a plain matrix (`side` 1).
+priv fn conv(mut g: Gpu, mut ws: Weights, name: str, n: u64, k: u64, side: u64) -> Conv needs { Mtl, Disk, std.tasks.Tasks } fails { Trouble } {
+    let from = ws.lend(mut g, "$name.weight", n * k * side * side)?
+    let w = ws.room(g, n * k * side * side * 2 + 64)?
+    if side == 3 {
+        g.run("pack_conv", [from, w], Args { n: n.to_u32(), k: k.to_u32() }, n, 1, 1, 32)?
+    } else {
+        g.run("to_half", [from, w], .{}, up(n * k, 32), 1, 1, 32)?
+    }
+    Conv { w, b: ws.keep(g, "$name.bias", n)?, n, k }
+}
+
+priv fn norm(g: Gpu, mut ws: Weights, name: str, k: u64) -> Norm needs { Mtl } fails { Trouble } {
+    Norm { w: ws.keep(g, "$name.weight", k)?, b: ws.keep(g, "$name.bias", k)?, k }
+}
+
+priv fn residual(mut g: Gpu, mut ws: Weights, name: str, n: u64, k: u64) -> Residual needs { Mtl, Disk, std.tasks.Tasks } fails { Trouble } {
+    Residual {
+        n1: norm(g, mut ws, "$name.norm1", k)?
+        c1: conv(mut g, mut ws, "$name.conv1", n, k, 3)?
+        n2: norm(g, mut ws, "$name.norm2", n)?
+        c2: conv(mut g, mut ws, "$name.conv2", n, n, 3)?
+        skip: if n == k { .None } else { .Some(conv(mut g, mut ws, "$name.conv_shortcut", n, k, 1)?) }
+    }
+}
+
+/// The decoder of FLUX.2 (32 channels in) or of Z-Image (16), which only differ in how they start.
+pub fn Decoder.open(mut g: Gpu, mut ws: Weights, model: Model) -> Decoder needs { Mtl, Disk, std.tasks.Tasks } fails { Trouble } {
+    let look = "decoder.mid_block.attentions.0"
+    let d = Decoder {
+        before: match model {
+            .Klein => .Some(Before { mean: ws.keep(g, "bn.running_mean", LATENT)?, var: ws.keep(g, "bn.running_var", LATENT)?, mix: conv(mut g, mut ws, "post_quant_conv", 32, 32, 1)? })
+            .ZImage => .None
+        }
+        first: conv(mut g, mut ws, "decoder.conv_in", 512, match model { .Klein => 32, .ZImage => 16 }, 3)?
+        mid: [residual(mut g, mut ws, "decoder.mid_block.resnets.0", 512, 512)?, residual(mut g, mut ws, "decoder.mid_block.resnets.1", 512, 512)?]
+        look: norm(g, mut ws, "$look.group_norm", 512)?
+        q: conv(mut g, mut ws, "$look.to_q", 512, 512, 1)?
+        k: conv(mut g, mut ws, "$look.to_k", 512, 512, 1)?
+        v: conv(mut g, mut ws, "$look.to_v", 512, 512, 1)?
+        out: conv(mut g, mut ws, "$look.to_out.0", 512, 512, 1)?
+        residuals: []
+        grow: []
+        last_norm: norm(g, mut ws, "decoder.conv_norm_out", 128)?
+        last: conv(mut g, mut ws, "decoder.conv_out", 3, 128, 3)?
+    }
+    let k: u64 = 512
+    for level in 0..4 {
+        let n = LEVELS[level]
+        for i in 0..3 {
+            d.residuals.push(residual(mut g, mut ws, "decoder.up_blocks.$level.resnets.$i", n, k)?)
+            k = n
+        }
+        if level < 3 { d.grow.push(conv(mut g, mut ws, "decoder.up_blocks.$level.upsamplers.0.conv", n, n, 3)?) }
+    }
+    d
+}
+
+/// Memory for pictures of `w` by `h` tokens, each 16 by 16 pixels.
+pub fn Easel.open(g: Gpu, w: u64, h: u64) -> Easel needs { Mtl } fails { Trouble } {
+    // The widest picture has 256 channels at full size.
+    let full = (16 * w + 2) * (16 * h + 2) * 256 * 2
+    let deep = 4 * w * h * 512 * 2
+    let rows = std.num.min(up(4 * w * h, 64) * 64, LOOK_ROWS)
+    Easel {
+        w, h
+        x: g.alloc(full)?
+        y: g.alloc(full)?
+        framed: g.alloc(full)?
+        sums: g.alloc(up(256 * w * h, 64) * 32 * 8)?
+        norm: g.alloc(1024 * 4)?
+        q: g.alloc(deep)?
+        k: g.alloc(deep)?
+        v: g.alloc(deep)?
+        scores: g.alloc(rows * 4 * w * h * 4)?
+        pixels: g.alloc(256 * w * h * 4 + 128)?
+    }
+}
+
+pub fn Easel.close(e: Easel, g: Gpu) needs { Mtl } {
+    for b in [e.x, e.y, e.framed, e.sums, e.norm, e.q, e.k, e.v, e.scores, e.pixels] { g.free(b) }
+}
+
+/// Works out the norm of picture `a` into `e.norm`.
+priv fn measure(mut g: Gpu, e: Easel, a: Buf, n: Norm, s: Shape) needs { Mtl } fails { Trouble } {
+    let tiles = up(s.w * s.h, 64)
+    g.run("group_sums", [a, e.sums], s.args(), tiles, 1, 1, 32)?
+    g.sync()
+    g.run("group_norm", [e.sums, n.w, n.b, e.norm], Args { m: tiles.to_u32(), ..s.args() }, 1, 1, 1, 512)?
+    g.sync()
+}
+
+/// Convolves the framed picture into `to`, adding `more` if there is one.
+priv fn convolve(mut g: Gpu, e: Easel, c: Conv, to: Buf, more: Option<Buf>, s: Shape) needs { Mtl } fails { Trouble } {
+    let a = Args { n: c.n.to_u32(), ..Shape { k: c.k, ..s }.args() }
+    let (name, add) = match more { .Some(m) => ("conv_add", m), .None => ("conv", to) }
+    g.run(name, [e.framed, c.w, c.b, to, add], a, up(c.n, 64), up(s.w, 64), s.h, 128)?
+    g.sync()
+}
+
+/// Every pixel times one matrix.
+priv fn blend(mut g: Gpu, c: Conv, from: Buf, to: Buf, more: Option<Buf>, s: Shape) needs { Mtl } fails { Trouble } {
+    let a = Args { n: c.n.to_u32(), k: c.k.to_u32(), m: (s.w * s.h).to_u32() }
+    let (name, add) = match more { .Some(m) => ("conv1_add", m), .None => ("conv1", to) }
+    g.run(name, [from, c.w, c.b, to, add], a, up(c.n, 64), up(s.w * s.h, 64), 1, 128)?
+}
+
+/// Norm, silu and frame: `a` ready for a convolution.
+priv fn ready(mut g: Gpu, e: Easel, a: Buf, n: Norm, s: Shape) needs { Mtl } fails { Trouble } {
+    measure(mut g, e, a, n, s)?
+    g.run("frame_norm", [a, e.norm, e.framed], s.args(), up(s.w + 2, 32), s.h + 2, 1, 32)?
+    g.sync()
+}
+
+/// Runs one residual block on `e.x`, in place.
+priv fn Residual.run(r: Residual, mut g: Gpu, e: Easel, s: Shape) needs { Mtl } fails { Trouble } {
+    ready(mut g, e, e.x, r.n1, Shape { k: r.n1.k, ..s })?
+    convolve(mut g, e, r.c1, e.y, .None, s)?
+    ready(mut g, e, e.y, r.n2, Shape { k: r.n2.k, ..s })?
+    let more = match r.skip {
+        .Some(c) => {
+            blend(mut g, c, e.x, e.y, .None, s)?
+            g.sync()
+            e.y
+        }
+        .None => e.x
+    }
+    convolve(mut g, e, r.c2, e.x, .Some(more), s)?
+}
+
+/// Every pixel of the deepest picture looks at every other.
+priv fn Decoder.attend(d: Decoder, mut g: Gpu, e: Easel, s: Shape) needs { Mtl } fails { Trouble } {
+    let n = s.w * s.h
+    measure(mut g, e, e.x, d.look, s)?
+    g.run("norm_only", [e.x, e.norm, e.y], s.args(), n, 1, 1, 32)?
+    g.sync()
+    blend(mut g, d.q, e.y, e.q, .None, s)?
+    blend(mut g, d.k, e.y, e.k, .None, s)?
+    blend(mut g, d.v, e.y, e.v, .None, s)?
+    g.sync()
+    let at: u64 = 0
+    while at < n {
+        let m = std.num.min(LOOK_ROWS, n - at)
+        let a = Args { m: m.to_u32(), n: n.to_u32(), k: 512, x: 1.0f32 / std.f32.sqrt(512.0) }
+        g.run("scores", [e.q.skip(at * 1024), e.k, e.scores], a, up(n, 64), up(m, 64), 1, 128)?
+        g.sync()
+        g.run("softmax", [e.scores], a, m, 1, 1, 32)?
+        g.sync()
+        g.run("mix_values", [e.scores, e.v, e.y.skip(at * 1024)], Args { n: 512, k: n.to_u32(), ..a }, 8, up(m, 64), 1, 128)?
+        g.sync()
+        at += m
+    }
+    blend(mut g, d.out, e.y, e.x, .Some(e.x), s)?
+    g.sync()
+}
+
+/// The start: latents to the deepest picture, in `e.x`.
+pub fn Decoder.begin(d: Decoder, mut g: Gpu, e: Easel, latents: Buf) needs { Mtl } fails { Trouble } {
+    let s = Shape { w: 2 * e.w, h: 2 * e.h, k: d.first.k }
+    if d.before is .Some(b) {
+        g.run("unpack", [latents, b.mean, b.var, e.x], Args { w: e.w.to_u32() }, e.w, e.h, 1, 32)?
+        g.sync()
+        blend(mut g, b.mix, e.x, e.y, .None, s)?
+    } else {
+        g.run("unpack_z", [latents, e.y], Args { w: e.w.to_u32() }, e.w, e.h, 1, 32)?
+    }
+    g.sync()
+    g.run("frame_plain", [e.y, e.framed], s.args(), s.w + 2, s.h + 2, 1, 32)?
+    g.sync()
+    convolve(mut g, e, d.first, e.x, .None, s)?
+}
+
+pub fn Decoder.middle(d: Decoder, mut g: Gpu, e: Easel) needs { Mtl } fails { Trouble } {
+    let s = Shape { w: 2 * e.w, h: 2 * e.h, k: 512 }
+    d.mid[0].run(mut g, e, s)?
+    d.attend(mut g, e, s)?
+    d.mid[1].run(mut g, e, s)?
+}
+
+/// Level `i` of the four; the first three end by doubling the picture.
+pub fn Decoder.level(d: Decoder, mut g: Gpu, e: Easel, i: u64) needs { Mtl } fails { Trouble } {
+    let scale: u64 = 2 << i
+    let s = Shape { w: scale * e.w, h: scale * e.h, k: LEVELS[i] }
+    for j in 0..3 { d.residuals[3 * i + j].run(mut g, e, s)? }
+    if i == 3 { return }
+    g.run("frame_up", [e.x, e.norm, e.framed], s.args(), up(2 * s.w + 2, 32), 2 * s.h + 2, 1, 32)?
+    g.sync()
+    convolve(mut g, e, d.grow[i], e.x, .None, Shape { w: 2 * s.w, h: 2 * s.h, k: s.k })?
+}
+
+/// The end: red, green, blue and opacity in `e.pixels`.
+pub fn Decoder.end(d: Decoder, mut g: Gpu, e: Easel) needs { Mtl } fails { Trouble } {
+    let s = Shape { w: 16 * e.w, h: 16 * e.h, k: 128 }
+    ready(mut g, e, e.x, d.last_norm, s)?
+    convolve(mut g, e, d.last, e.y, .None, s)?
+    g.run("pixels", [e.y, e.pixels], .{}, up(s.w * s.h, 32), 1, 1, 32)?
+    g.sync()
+}
+
+/// Latents to pixels.
+pub fn Decoder.run(d: Decoder, mut g: Gpu, e: Easel, latents: Buf) needs { Mtl } fails { Trouble } {
+    d.begin(mut g, e, latents)?
+    d.middle(mut g, e)?
+    for i in 0..4 { d.level(mut g, e, i)? }
+    d.end(mut g, e)?
+}

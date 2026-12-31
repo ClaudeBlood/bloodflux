@@ -1,0 +1,8 @@
+# What the build makes
+/bloodflux
+/check-it
+/BloodFlux.app/
+# Pictures from trying it out
+/*.png
+.DS_Store
+__pycache__/

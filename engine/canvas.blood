@@ -1,0 +1,154 @@
+/// What both painter models share: the GPU memory for one picture size, and the passes over it.
+namespace bloodflux
+
+/// Most tokens of text.
+pub const TEXT: u64 = 512
+/// Rows are padded to a whole number of GPU tiles.
+const TILE: u64 = 128
+
+/// The measures of a painter model.
+@derive(Copy)
+pub struct Build {
+    /// Numbers per token inside the model; 128 per attention head.
+    dim: u64
+    /// Numbers per token of the picture itself.
+    latent: u64
+    /// The widest rows between two layers.
+    wide: u64
+    /// Bytes per row for layer results that are normed before they are added; 0 without such.
+    result: u64
+    /// How many rows of shifts and scales one step needs.
+    shifts: u64
+}
+
+pub struct Canvas {
+    /// Tokens across and down, each 16 by 16 pixels.
+    w: u64
+    h: u64
+    build: Build
+    /// Rows in use, and rows there is room for.
+    rows: u64
+    span: u64
+    /// Where each token sits, as rotations.
+    spin: Buf
+    text: Buf
+    latents: Buf
+    /// Which way each latent should move.
+    flow: Buf
+    x: Buf
+    packed: Buf
+    scale: Buf
+    qkv: Buf
+    q: Buf
+    k: Buf
+    v: Buf
+    q_scale: Buf
+    k_scale: Buf
+    mix: Buf
+    result: Buf
+    time: Buf
+    temb: Buf
+    shifts: Buf
+}
+
+/// 8-bit weights, and one scale per output.
+@derive(Copy)
+struct Packed { w: Buf, s: Buf }
+
+/// Rows `at` to `at + m` of the canvas.
+@derive(Copy)
+struct Part { at: u64, m: u64 }
+
+fn up(a: u64, b: u64) -> u64 { (a + b - 1) / b }
+
+/// Memory for `n` packed rows of `k` numbers.
+fn packed(g: Gpu, mut ws: Weights, n: u64, k: u64) -> Packed needs { Mtl } fails { Trouble } {
+    Packed { w: ws.room(g, n * k)?, s: ws.room(g, n * 4)? }
+}
+
+/// Reads weights of `n` rows by `k` numbers into `to`, `at` rows down, as 8-bit numbers times `factor`.
+fn pack(mut g: Gpu, mut ws: Weights, name: str, to: Packed, at: u64, n: u64, k: u64, factor: f32) needs { Mtl, Disk, std.tasks.Tasks } fails { Trouble } {
+    let file = "$name.weight"
+    let from = ws.lend(mut g, file, n * k)?
+    g.run(if ws.is_wide(file) { "pack_rows_float" } else { "pack_rows" }, [from, to.w.skip(at * k), to.s.skip(at * 4)], Args { k: k.to_u32(), x: factor }, n, 1, 1, 32)?
+}
+
+/// Memory for pictures of `w` by `h` tokens, for a model that puts at most `rows` rows on it.
+fn Canvas.open(g: Gpu, b: Build, w: u64, h: u64, rows: u64) -> Canvas needs { Mtl } fails { Trouble } {
+    let span = up(rows, TILE) * TILE
+    let heads = b.dim / 128
+    Canvas {
+        w, h, build: b, rows, span
+        spin: g.alloc(span * 512)?
+        text: g.alloc(TEXT * b.dim * 4)?
+        latents: g.alloc(up(w * h, TILE) * TILE * b.latent * 4)?
+        flow: g.alloc(up(w * h, TILE) * TILE * b.latent * 4)?
+        x: g.alloc(span * b.dim * 4)?
+        packed: g.alloc(span * b.wide)?
+        scale: g.alloc(span * 4)?
+        qkv: g.alloc(span * b.dim * 6)?
+        q: g.alloc(span * b.dim)?
+        k: g.alloc(span * b.dim)?
+        v: g.alloc(span * b.dim * 2)?
+        q_scale: g.alloc(span * heads * 4)?
+        k_scale: g.alloc(span * heads * 4)?
+        // The last layer needs a whole row of 32-bit numbers here.
+        mix: g.alloc(span * std.num.max(b.wide * 2, b.dim * 4))?
+        result: g.alloc(span * b.result)?
+        time: g.alloc(256 * 4)?
+        temb: g.alloc(2 * b.dim * 4)?
+        shifts: g.alloc(b.shifts * b.dim * 4)?
+    }
+}
+
+pub fn Canvas.close(c: Canvas, g: Gpu) needs { Mtl } {
+    for b in [c.spin, c.text, c.latents, c.flow, c.x, c.packed, c.scale, c.qkv, c.q, c.k, c.v, c.q_scale, c.k_scale, c.mix, c.result, c.time, c.temb, c.shifts] { g.free(b) }
+}
+
+/// Row `i` of the shifts and scales.
+fn Canvas.shift(c: Canvas, i: u64) -> Buf { c.shifts.skip(i * c.build.dim * 4) }
+
+/// Row `at` of the running sum.
+fn Canvas.row(c: Canvas, at: u64) -> Buf { c.x.skip(at * c.build.dim * 4) }
+
+/// Runs an 8-bit layer over the packed rows of `p`, `k` numbers each.
+fn layer(mut g: Gpu, kernel: str, c: Canvas, p: Part, l: Packed, n: u64, k: u64, span: u64, more: [Buf]) needs { Mtl } fails { Trouble } {
+    let bufs: Vec<Buf> = [c.packed.skip(p.at * k), c.scale.skip(p.at * 4), l.w, l.s]
+    for b in more { bufs.push(b) }
+    g.run(kernel, bufs, Args { m: p.m.to_u32(), n: n.to_u32(), k: k.to_u32(), span: span.to_u32() }, up(n, 64), up(p.m, TILE), 1, 128)?
+}
+
+/// Splits the rows of `p` into attention heads, normed and turned.
+fn heads(mut g: Gpu, c: Canvas, p: Part, nq: Buf, nk: Buf) needs { Mtl } fails { Trouble } {
+    let n = c.build.dim / 128
+    let a = Args { heads: n.to_u32(), span: c.span.to_u32(), x: 1.0e-5 }
+    let bufs = [c.qkv.skip(p.at * c.build.dim * 6), nq, nk, c.spin.skip(p.at * 512), c.q.skip(p.at * 128), c.k.skip(p.at * 128), c.v.skip(p.at * 256), c.q_scale.skip(p.at * 4), c.k_scale.skip(p.at * 4)]
+    g.run("heads", bufs, a, n, p.m, 1, 32)?
+}
+
+/// Every row of `p` looks at every other. The results are rows of `span` numbers in `c.mix`.
+fn attend(mut g: Gpu, c: Canvas, p: Part, span: u64) needs { Mtl } fails { Trouble } {
+    let a = Args { m: p.m.to_u32(), k: span.to_u32(), span: c.span.to_u32() }
+    let bufs = [c.q.skip(p.at * 128), c.k.skip(p.at * 128), c.v.skip(p.at * 256), c.mix.skip(p.at * span * 2), c.q_scale.skip(p.at * 4), c.k_scale.skip(p.at * 4)]
+    g.run("attention", bufs, a, up(p.m, 64), c.build.dim / 128, 1, 128)?
+}
+
+/// Packs `k` numbers of each row of `p` from `c.mix`.
+fn requant(mut g: Gpu, c: Canvas, p: Part, k: u64) needs { Mtl } fails { Trouble } {
+    g.run("quant", [c.mix.skip(p.at * k * 2), c.packed.skip(p.at * k), c.scale.skip(p.at * 4)], Args { k: k.to_u32() }, p.m, 1, 1, 32)?
+}
+
+/// Matrix products in full precision: `m` rows of `k` numbers to `n` each, plus a bias if the kernel has one.
+fn full(mut g: Gpu, kernel: str, bufs: [Buf], m: u64, n: u64, k: u64, factor: f32) needs { Mtl } fails { Trouble } {
+    g.run(kernel, bufs, Args { m: m.to_u32(), n: n.to_u32(), k: k.to_u32(), span: n.to_u32(), x: factor }, up(n, 64), up(m, 64), 1, 128)?
+}
+
+/// Writes the time as 256 waves of different speeds to `c.time`. The GPU must be done with the last ones.
+fn Canvas.set_time(c: Canvas, g: Gpu, time: f64) needs { Mtl } {
+    let out: Vec<f32> = Vec.with_capacity(256)
+    for i in 0..256 {
+        let a = time * std.f64.exp(-(std.f64.ln(10000.0)) * (i % 128).to_f64() / 128.0)
+        out.push(if i < 128 { std.f64.cos(a) } else { std.f64.sin(a) }.to_f32())
+    }
+    g.fill(c.time, out)
+}

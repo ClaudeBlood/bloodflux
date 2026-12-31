@@ -1,0 +1,204 @@
+/// Tests of what the window decides, without a window or a model.
+namespace bloodflux.app
+
+fn after(mut s: State, move msgs: Vec<Msg>) {
+    let cmds = ui.Cmds.new<Msg>()
+    for m in msgs { update(mut s, m.clone(), mut cmds) }
+}
+
+fn piece(id: u64, prompt: str) -> Piece {
+    Piece {
+        order: Order { id, model: .ZImage, prompt: prompt.clone(), shape: .Wide, scale: .Large, seed: 77, steps: 3 }
+        w: 1, h: 1, pixels: [0, 0, 0, 255], thumb: ui.ImageId.none(), thumb_w: 1, thumb_h: 1, seconds: 1.0
+    }
+}
+
+test "every size is a shape the model can paint" {
+    for shape in SHAPES { for scale in SCALES {
+        let (w, h) = size_of(shape, scale)
+        assert w % 16 == 0 && h % 16 == 0
+        let (a, b) = shape.ratio()
+        assert std.f64.abs(w.to_f64() / h.to_f64() / (a.to_f64() / b.to_f64()) - 1.0) < 0.03
+        let side = scale.side().to_f64()
+        assert std.f64.abs((w * h).to_f64() / (side * side) - 1.0) < 0.04
+    } }
+    assert size_of(.Square, .Medium) == (1024, 1024)
+    assert size_of(.Wide, .Small) == (688, 384)
+}
+
+test "file names come from the first words" {
+    assert file_name("A red fox, in snow!") == "a-red-fox-in-snow"
+    assert file_name("one two three four five six seven eight") == "one-two-three-four-five-six"
+    assert file_name("../../etc/passwd") == "etc-passwd"
+    assert file_name("  \n ") == "picture"
+    assert file_name("Café à Paris") == "café-à-paris"
+}
+
+test "long prompts are cut between words" {
+    assert cut("a red\nfox", 20) == "a red fox"
+    assert cut("a red fox in snow", 11) == "a red fox…"
+    assert cut("a red fox in snow", 9) == "a red fox…"
+    assert cut("ééééé", 3) == "é…"
+}
+
+test "the prompt grows with the window" {
+    assert prompt_height(680.0) == 119.0
+    assert prompt_height(780.0) == 219.0
+    assert prompt_height(2000.0) == 320.0
+}
+
+test "thumbnails are averages" {
+    let p = image.Image { w: 4, h: 2, pixels: [if i % 4 == 3 { 255u8 } else if i / 4 % 2 == 0 { 0 } else { 100 } for i in 0u64..32] }
+    let t = shrink(p, 2)
+    assert t.w == 2 && t.h == 1
+    assert t.pixels == [50, 50, 50, 255, 50, 50, 50, 255]
+    assert shrink(p, 9).pixels == p.pixels
+}
+
+test "painting needs a prompt, and one at a time" {
+    let s = State { pipe: 0 }
+    after(mut s, [.Paint])
+    assert s.busy is .None && s.wishes.is_empty()
+    s.typed = "  a pond \n"
+    after(mut s, [.Paint, .Paint])
+    assert s.busy is .Some(_) && s.wishes.len() == 1
+    let .Send { order } = s.wishes[0] else { assert false; return }
+    assert order.prompt == "a pond" && order.steps == 4 && order.id == 1
+}
+
+test "a kept seed stays, others change" {
+    let s = State { pipe: 0, typed: "a pond" }
+    s.seed.set("42")
+    s.hold = true
+    after(mut s, [.Paint])
+    assert s.seed.value == "42"
+    let .Send { order } = s.wishes[0] else { assert false; return }
+    assert order.seed == 42
+    let t = State { pipe: 0, typed: "a pond" }
+    t.seed.set("99999999")
+    after(mut t, [.Paint])
+    assert t.seed.value != "99999999"
+    let u = State { pipe: 0 }
+    after(mut u, [.Hold])
+    assert u.hold && !u.seed.value.is_empty()
+}
+
+test "steps stay within reason" {
+    let s = State { pipe: 0 }
+    after(mut s, [Msg.Steps { by: -1 } for _i in 0..9])
+    assert s.steps == 1
+    after(mut s, [Msg.Steps { by: 1 } for _i in 0..30])
+    assert s.steps == MOST_STEPS
+}
+
+test "stop calls off the painting under way" {
+    let s = State { pipe: 0, typed: "a pond" }
+    after(mut s, [.Stop])
+    assert s.wishes.is_empty()
+    after(mut s, [.Paint, .Stop])
+    let .Some(b) = s.busy else { assert false; return }
+    assert b.stopping
+    let .Call { off } = s.wishes[1] else { assert false; return }
+    assert off == b.id
+}
+
+test "older and newer stop at the ends, and settings come back" {
+    let s = State { pipe: 0, pieces: [piece(1, "first"), piece(2, "second")], shown: .Some(1) }
+    after(mut s, [.Move { by: -1 }])
+    assert s.wishes.is_empty()
+    after(mut s, [.Move { by: 1 }])
+    let .Hang { ix } = s.wishes[0] else { assert false; return }
+    assert ix == 0
+    s.shown = .Some(0)
+    after(mut s, [.Move { by: 1 }, .Reuse])
+    assert s.wishes.len() == 3 && s.model == .ZImage
+    let .Write { text } = s.wishes[2] else { assert false; return }
+    assert text == "first" && s.shape == .Wide && s.scale == .Large && s.steps == 3
+    assert s.hold && s.seed.value == "77"
+}
+
+test "what a byte means survives the pipe" {
+    for k in [Knock.News, .Typed, .Here, .Leave, .Theme, .New, .Paint, .Stop, .Save, .Copy, .Reuse, .Older, .Newer, .Prompt, .Klein, .ZImage, .Get] {
+        assert Knock.of(k.code()) == k
+    }
+}
+
+test "each model comes with its own number of steps" {
+    let s = State { pipe: 0, typed: "a pond" }
+    after(mut s, [.PickModel { model: .Klein }])
+    assert s.wishes.is_empty() && s.steps == 4
+    after(mut s, [.PickModel { model: .ZImage }, .Paint, .PickModel { model: .Klein }])
+    assert s.steps == 4 && s.model == .Klein
+    let .Load { model } = s.wishes[0] else { assert false; return }
+    let .Send { order } = s.wishes[1] else { assert false; return }
+    // What is being painted keeps the model it was ordered with.
+    assert model == .ZImage && order.model == .ZImage && order.steps == 8
+    let .Some(b) = s.busy else { assert false; return }
+    assert b.model == .ZImage
+}
+
+test "the picker says what a model is doing" {
+    let s = State { pipe: 0, typed: "a pond" }
+    assert model_note(s, .Klein) == "Loading…" && model_note(s, .ZImage) == "Better photos and text"
+    s.ready = .Some(.Klein)
+    assert model_note(s, .Klein) == "Fastest"
+    after(mut s, [.Paint, .PickModel { model: .ZImage }])
+    assert model_note(s, .ZImage) == "For the next one"
+    s.busy = .None
+    assert model_note(s, .ZImage) == "Loading…"
+    // A model that is not there does not go on loading.
+    s.trouble = .Some("no such file")
+    assert model_note(s, .ZImage) == "Better photos and text"
+}
+
+test "New clears the prompt, the seed and the canvas, and keeps the rest" {
+    let s = State { pipe: 0 }
+    assert !s.can_clear()
+    after(mut s, [.New])
+    assert s.wishes.is_empty()
+    s.pieces.push(piece(1, "a pond"))
+    s.shown = .Some(0)
+    s.typed = "a pond"
+    after(mut s, [.PickShape { shape: .Tall }, .Hold, .New])
+    assert s.shown is .None && s.pieces.len() == 1 && s.shape == .Tall
+    assert !s.hold && s.seed.value.is_empty()
+    assert s.wishes.len() == 2 && s.wishes[0] is .Clear
+    let .Write { text } = s.wishes[1] else { assert false; return }
+    assert text == "" && !s.can_clear()
+    // The last picture is one step back.
+    after(mut s, [.Move { by: 1 }])
+    let .Hang { ix } = s.wishes[2] else { assert false; return }
+    assert ix == 0
+}
+
+test "New calls off what is being painted" {
+    let s = State { pipe: 0, typed: "a pond" }
+    after(mut s, [.Paint, .New])
+    let .Some(b) = s.busy else { assert false; return }
+    assert b.stopping && s.fresh
+    let .Call { off } = s.wishes[1] else { assert false; return }
+    assert off == b.id && !s.can_clear()
+    // Nor is the old prompt painted by a quick Command-Return.
+    s.busy = .None
+    after(mut s, [.Paint])
+    assert s.busy is .None
+    // The next painting is on the canvas again.
+    s.typed = "a lake"
+    after(mut s, [.Paint])
+    assert !s.fresh && s.busy is .Some(_)
+}
+
+test "a model that is not on this Mac is downloaded before it paints" {
+    let s = State { pipe: 0, typed: "a pond", left: [bloodflux.Rest {}, bloodflux.Rest { files: 6, bytes: 24_800_000_000 }] }
+    after(mut s, [.PickModel { model: .ZImage }, .Paint])
+    assert s.model == .ZImage && s.busy is .None && s.wishes.is_empty()
+    assert model_note(s, .ZImage) == "Download, 24.8 GB"
+    after(mut s, [.Get, .Get])
+    assert s.wishes.len() == 1 && s.wishes[0] is .Get { .. }
+    // Meanwhile the other model paints.
+    after(mut s, [.PickModel { model: .Klein }, .Paint])
+    assert s.busy is .Some(_) && model_note(s, .ZImage) == "Downloading, 0%"
+    after(mut s, [.Halt])
+    let .Some(f) = s.fetch else { assert false; return }
+    assert f.stopping && f.model == .ZImage
+}

@@ -1,0 +1,264 @@
+/// The app: a window for the picture generator.
+namespace bloodflux.app
+
+priv fn shell(s: State, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
+    sh.window_with(ui.app.MAIN, "BloodFlux", ui.app.WindowSpec {
+        kind: .Standard { initial_size: ui.Size { w: 1160.0, h: 820.0 }, min: .Some(ui.Size { w: 820.0, h: 680.0 }), toolbar: .Unified { sidebar_w: SIDEBAR } }
+        theme: if s.dark { .Dark } else { .Light }
+    })
+    sh.fd(s.pipe, Msg.Knocked)
+}
+
+/// The menu items that only sometimes make sense.
+@derive(Copy)
+priv struct Menus { fresh: Id, get: Id, paint: Id, stop: Id, save: Id, copy: Id, reuse: Id, older: Id, newer: Id, models: [Id; 2] }
+
+priv fn add_menus(hub: Id) -> Option<Menus> needs { Mac } {
+    let file = add_menu(hub, "File", 1, [
+        Entry { name: "New", key: "n", code: .New }
+        Entry { name: "Save Picture…", key: "s", code: .Save }
+        Entry { name: "Copy Picture", key: "c", mods: COMMAND | SHIFT, code: .Copy }
+    ])
+    let picture = add_menu(hub, "Picture", 4, [
+        Entry { name: "Paint", key: "\r", code: .Paint }
+        Entry { name: "Stop", key: ".", code: .Stop }
+        Entry { name: "Reuse Settings", key: "u", code: .Reuse }
+        Entry { name: "Older Picture", key: "[", code: .Older }
+        Entry { name: "Newer Picture", key: "]", code: .Newer }
+        Entry { name: "Edit Prompt", key: "l", code: .Prompt }
+    ])
+    let model = add_menu(hub, "Model", 5, [
+        Entry { name: bloodflux.Model.Klein.name(), key: "1", code: .Klein }
+        Entry { name: bloodflux.Model.ZImage.name(), key: "2", code: .ZImage }
+        Entry { name: "Download", key: "d", code: .Get }
+    ])
+    if file.len() < 3 || picture.len() < 5 || model.len() < 3 { return .None }
+    .Some(Menus { fresh: file[0], get: model[2], paint: picture[0], stop: picture[1], save: file[1], copy: file[2], reuse: picture[2], older: picture[3], newer: picture[4], models: [model[0], model[1]] })
+}
+
+priv fn Menus.show(m: Menus, s: State) needs { Mac } {
+    let (shown, n) = (s.shown is .Some(_), s.pieces.len())
+    let at = match s.shown { .Some(ix) => ix, .None => n }
+    Mac.set_enabled(m.fresh, s.can_clear())
+    Mac.set_enabled(m.paint, s.can_paint())
+    Mac.set_enabled(m.get, s.fetch is .None && !s.has(s.model))
+    Mac.set_enabled(m.stop, s.busy is .Some(_))
+    for item in [m.save, m.copy, m.reuse] { Mac.set_enabled(item, shown) }
+    Mac.set_enabled(m.older, n > 0 && at > 0)
+    Mac.set_enabled(m.newer, at + 1 < n)
+    for i in 0..2 { Mac.set_tick(m.models[i], if i == place(s.model) { 1 } else { 0 }) }
+}
+
+priv fn take_down(mut s: State, mut r: ui.app.Runner<ui.app.Main, Msg>) needs { ui.WindowHost } {
+    let old = std.mem.take(mut s.layers)
+    let _ = r.with_window(ui.app.MAIN) { mut w => for l in old { w.release_image(l.image) } }
+}
+
+/// Puts a picture on the canvas, over what is there.
+priv fn put_up(mut s: State, mut r: ui.app.Runner<ui.app.Main, Msg>, p: image.Image) needs { ui.WindowHost } {
+    let id = ui.ImageId.none()
+    let _ = r.with_window(ui.app.MAIN) { mut w => id = w.upload_image(p.pixels, p.w.to_u64(), p.h.to_u64()) }
+    s.layer_key += 1
+    s.layers.push(Layer { key: s.layer_key, image: id })
+}
+
+/// Shows finished picture `ix`.
+priv fn hang(mut s: State, mut r: ui.app.Runner<ui.app.Main, Msg>, ix: u64) needs { ui.WindowHost } {
+    take_down(mut s, mut r)
+    let picture = image.Image { w: s.pieces[ix].w.to_u32(), h: s.pieces[ix].h.to_u32(), pixels: s.pieces[ix].pixels.clone() }
+    put_up(mut s, mut r, picture)
+    s.shown = .Some(ix)
+    s.said = .None
+}
+
+/// After a painting that came to nothing: the last finished picture, or the empty canvas. What New
+/// cleared stays clear.
+priv fn hang_last(mut s: State, mut r: ui.app.Runner<ui.app.Main, Msg>) needs { ui.WindowHost } {
+    if s.shown is .Some(_) || s.fresh { return }
+    if s.pieces.is_empty() { take_down(mut s, mut r) } else { hang(mut s, mut r, s.pieces.len() - 1) }
+}
+
+/// Looks at what is still to download.
+priv fn count(mut s: State, hub: str) needs { std.sys.Fs } {
+    for i in 0..bloodflux.MODELS.len() { s.left[i] = bloodflux.MODELS[i].left(hub) }
+}
+
+priv fn hear(mut s: State, mut r: ui.app.Runner<ui.app.Main, Msg>, hub: str, move n: News) needs { ui.WindowHost, std.sys.Fs } {
+    match move n {
+        .Ready { model } => { s.ready = .Some(model); if s.busy is .None { s.trouble = .None } }
+        .Step { id, done, look } => {
+            let .Some(b) = s.busy else { return }
+            if b.id != id { return }
+            s.busy = .Some(Busy { reading: false, done, ..b })
+            // Someone may be looking at an older picture meanwhile.
+            if s.shown is .None && !s.fresh && look is .Some(p) { put_up(mut s, mut r, p) }
+        }
+        .Done { order, picture, thumb, seconds } => {
+            let small = ui.ImageId.none()
+            let _ = r.with_window(ui.app.MAIN) { mut w => small = w.upload_image(thumb.pixels, thumb.w.to_u64(), thumb.h.to_u64()) }
+            if !s.fresh {
+                if s.shown is .Some(_) { take_down(mut s, mut r) }
+                put_up(mut s, mut r, picture)
+                s.shown = .Some(s.pieces.len())
+            }
+            s.pieces.push(Piece { order, w: picture.w.to_u64(), h: picture.h.to_u64(), pixels: picture.pixels, thumb: small, thumb_w: thumb.w.to_u64(), thumb_h: thumb.h.to_u64(), seconds })
+            s.busy = .None
+        }
+        .Stopped => { s.busy = .None; hang_last(mut s, mut r) }
+        .Fetching { share, words } => {
+            if s.fetch is .Some(f) { s.fetch = .Some(Fetching { model: f.model, share, words, stopping: f.stopping }) }
+        }
+        .Fetched { why } => {
+            let was = std.mem.take(mut s.fetch)
+            if why is .Some(_) || s.busy is .None { s.trouble = why }
+            count(mut s, hub)
+            if was is .Some(f) && f.model == s.model && s.has(s.model) { s.wishes.push(.Load { model: s.model }) }
+        }
+        .Failed { why } => {
+            s.trouble = .Some(why)
+            if s.busy is .Some(_) { s.busy = .None; hang_last(mut s, mut r) }
+        }
+    }
+}
+
+/// Picture `ix` as a PNG file.
+priv fn png(s: State, ix: u64) -> Vec<u8> fails { image.Error } {
+    let p = s.pieces[ix]
+    image.png_encode(image.Image { w: p.w.to_u32(), h: p.h.to_u32(), pixels: p.pixels.clone() })?
+}
+
+/// What macOS says went wrong.
+pub fn reason(e: ui.desktop.Error) -> str {
+    match e {
+        .Unsupported => "macOS does not allow it"
+        .InvalidUrl { message } => message.clone()
+        .InvalidInput { message } => message.clone()
+        .Failed { message } => message.clone()
+    }
+}
+
+/// Asks where, and writes picture `ix` there. Returns what to tell; nothing when it is called off.
+priv fn save(mut s: State, ix: u64) -> Option<str> needs { ui.desktop.Host, std.sys.Fs } {
+    let name = "${file_name(s.pieces[ix].order.prompt)}-${s.pieces[ix].order.seed}.png"
+    let options = ui.desktop.SaveFileOptions { default_name: .Some(name), allowed_extensions: ["png"] }
+    let chosen = ui.desktop.save_file(options) catch { e => return .Some("Not saved: ${reason(e)}") }
+    let .Some(path) = chosen else { return .None }
+    let bytes = png(s, ix) catch { e => return .Some("Not saved: ${std.text.show(e)}") }
+    std.sys.Fs.write(path, bytes) catch { std.sys.IoError { .. } => return .Some("Not saved: that place cannot be written to") }
+    s.pieces[ix].saved = .Some(path)
+    .Some("Saved")
+}
+
+priv fn copy(s: State, ix: u64) -> str needs { ui.desktop.Host } {
+    let bytes = png(s, ix) catch { e => return "Not copied: ${std.text.show(e)}" }
+    ui.desktop.clipboard_write_png(bytes) catch { e => return "Not copied: ${reason(e)}" }
+    "Copied"
+}
+
+/// Everything the window asked for that needs more than its own state.
+priv fn grant(mut s: State, mut r: ui.app.Runner<ui.app.Main, Msg>, d: Desk, prompt: Prompt) needs { ui.WindowHost, ui.desktop.Host, Mac, std.sys.Fs } {
+    let codes: [u8; 64] = [0; 64]
+    while !s.wishes.is_empty() {
+        for wish in std.mem.take(mut s.wishes) {
+            match wish {
+                .Send { order } => {
+                    take_down(mut s, mut r)
+                    let _ = d.jobs.try_send(.Paint { order: order.clone() })
+                }
+                .Load { model } => {
+                    d.want.store(place(model), .Release)
+                    let _ = d.jobs.try_send(.Load { model })
+                }
+                .Call { off } => d.stop.store(off, .Release)
+                .Get { model } => {
+                    d.fetch.total.store(0, .Release)
+                    d.fetch.stop.store(false, .Release)
+                    let _ = d.wanted.try_send(model)
+                }
+                .Halt => d.fetch.stop.store(true, .Release)
+                .Hang { ix } => hang(mut s, mut r, ix)
+                .Clear => take_down(mut s, mut r)
+                .Write { text } => { prompt.set(text); s.typed = text.clone() }
+                .Save => { if s.shown is .Some(ix) { s.said = save(mut s, ix) } }
+                .Copy => { if s.shown is .Some(ix) { s.said = .Some(copy(s, ix)) } }
+                .Reveal => {
+                    if s.shown is .Some(ix) && s.pieces[ix].saved is .Some(path) {
+                        ui.desktop.reveal_file(path) catch { e => s.said = .Some("Not shown: ${reason(e)}") }
+                    }
+                }
+                .Listen => {
+                    let n = Mac.read_fd(s.pipe, mut codes, 64)
+                    for i in 0..std.num.max(n, 0).to_u64() {
+                        let msg: Option<Msg> = match Knock.of(codes[i]) {
+                            .News => { if d.news.try_recv() is .Ok(news) { hear(mut s, mut r, d.hub, news) }; .None }
+                            .Typed => { s.typed = prompt.text(); .None }
+                            .Here => .Some(.Writing)
+                            .Leave => { prompt.leave(); .None }
+                            .Prompt => { prompt.enter(); .Some(.Writing) }
+                            .Theme => { s.dark = system_is_dark(); .None }
+                            .New => .Some(.New)
+                            .Paint => .Some(.Paint)
+                            .Stop => .Some(.Stop)
+                            .Save => .Some(.Save)
+                            .Copy => .Some(.Copy)
+                            .Reuse => .Some(.Reuse)
+                            .Older => .Some(.Move { by: 1 })
+                            .Newer => .Some(.Move { by: -1 })
+                            .Klein => .Some(.PickModel { model: .Klein })
+                            .ZImage => .Some(.PickModel { model: .ZImage })
+                            .Get => .Some(.Get)
+                        }
+                        if msg is .Some(m) { let _ = r.send(mut s, ui.app.MAIN, m, update) }
+                    }
+                }
+            }
+        }
+        r.invalidate(ui.app.MAIN)
+    }
+}
+
+/// Shows the window until it closes. Returns the exit status.
+priv fn run(d: Desk, pipe: i32) -> u8 needs { ui.WindowHost, ui.desktop.Host, Mac, std.sys.Fs } {
+    let r = ui.app.Runner.open<ui.app.Main, Msg>()
+    defer r.close()
+    let s = State { pipe, dark: system_is_dark() }
+    count(mut s, d.hub)
+    // The first one that is here, or else the first.
+    for model in bloodflux.MODELS { if s.has(model) { s.model = model; s.steps = model.steps(); s.wishes.push(.Load { model }); break } }
+    let extras: Option<(Prompt, Menus)> = .None
+    while r.next(mut s, shell, draw, update) {
+        if extras is .None {
+            let .Some(hub) = make_hub(d.pipe) else { return 1 }
+            let .Some(prompt) = Prompt.open(hub, 16.0, PROMPT_Y.to_f64(), 268.0, 146.0) else { return 1 }
+            let .Some(menus) = add_menus(hub) else { return 1 }
+            extras = .Some((prompt, menus))
+        }
+        if extras is .Some((prompt, menus)) {
+            grant(mut s, mut r, d, prompt)
+            prompt.stretch(PROMPT_Y.to_f64(), prompt_height(prompt.room().to_f32()).to_f64())
+            menus.show(s)
+        }
+    }
+    0
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Live, Mac, bloodflux.Mtl, bloodflux.Disk, bloodflux.Unix, std.tasks.PoolTasks } {
+        let ends: [i32; 2] = [0, 0]
+        if Mac.pipe(mut ends) != 0 { return 1 }
+        let d = Desk { jobs: std.sync.Channel.new<Job>(0), news: std.sync.Channel.new<News>(0), stop: std.sync.Atomic.new(0u64), want: std.sync.Atomic.new(0u64), wanted: std.sync.Channel.new<bloodflux.Model>(0), fetch: bloodflux.Fetch.new(), pipe: ends[1], hub: bloodflux.hub_folder(), site: bloodflux.hub_site() }
+        scope {
+            let work = fork { studio(d) }
+            let load = fork { porter(d) }
+            let status = run(d, ends[0])
+            // A step under way cannot be called off, and nothing is left to wait for.
+            Mac.leave(status.to_i32())
+            std.sync.Channel.close(d.jobs)
+            std.sync.Channel.close(d.wanted)
+            work.join_ok()
+            load.join_ok()
+        }
+        d.close()
+        0
+    }
+}

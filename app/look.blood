@@ -1,0 +1,463 @@
+/// How the window looks: a sidebar to say what to paint, and a wall to hang the picture on.
+namespace bloodflux.app
+
+pub const SIDEBAR: f32 = 300.0
+priv const EDGE: f32 = 16.0
+priv const INNER: f32 = 268.0
+/// Room for the window's buttons and the picture's actions.
+priv const TOP: f32 = 52.0
+pub const PROMPT_Y: f32 = 78.0
+priv const STRIP: f32 = 104.0
+priv const LABEL: f32 = 104.0
+/// Wide enough for the longest of `IDEAS`.
+priv const IDEA_W: f32 = 400.0
+
+/// The empty canvas has the color that starts like the model's name: International Klein Blue, or
+/// Zinnober, which is German for vermilion.
+priv fn paint_of(m: bloodflux.Model) -> u32 { match m { .Klein => 0x002FA7, .ZImage => 0xD23B22 } }
+
+@derive(Copy)
+priv struct Colors {
+    ink: ui.Color
+    muted: ui.Color
+    line: ui.Color
+    /// Around a tick box, which has nothing else to be seen by.
+    edge: ui.Color
+    /// Behind a bar, and between the two sides of the window.
+    rail: ui.Color
+    /// Behind choices that belong together.
+    track: ui.Color
+    field: ui.Color
+    raised: ui.Color
+    hover: ui.Color
+    press: ui.Color
+    accent: ui.Color
+    accent_hover: ui.Color
+    accent_press: ui.Color
+    picked: ui.Color
+    on_picked: ui.Color
+    alarm: ui.Color
+}
+
+priv fn rgb(hex: u32, a: f32) -> ui.Color { ui.Color.from_rgb(hex, a) }
+
+priv fn colors(dark: bool) -> Colors {
+    if dark {
+        Colors {
+            ink: rgb(0xF2F2F4, 1.0), muted: rgb(0xA9A9B2, 1.0), line: rgb(0xFFFFFF, 0.05), edge: rgb(0xFFFFFF, 0.14), rail: rgb(0xFFFFFF, 0.05), track: rgb(0x000000, 0.28), field: rgb(0x000000, 0.35), raised: rgb(0xFFFFFF, 0.018)
+            hover: rgb(0xFFFFFF, 0.04), press: rgb(0xFFFFFF, 0.08)
+            accent: rgb(0x2553D9, 1.0), accent_hover: rgb(0x3563E9, 1.0), accent_press: rgb(0x1C44B8, 1.0)
+            picked: rgb(0x4C78FF, 0.20), on_picked: rgb(0xFFFFFF, 1.0), alarm: rgb(0xFF9A8F, 1.0)
+        }
+    } else {
+        Colors {
+            ink: rgb(0x1B1B20, 1.0), muted: rgb(0x5C5C66, 1.0), line: rgb(0xA8A8AE, 1.0), edge: rgb(0x84848C, 1.0), rail: rgb(0x000000, 0.18), track: rgb(0x000000, 0.07), field: rgb(0xFFFFFF, 0.82), raised: rgb(0xFFFFFF, 0.75)
+            hover: rgb(0x000000, 0.06), press: rgb(0x000000, 0.11)
+            accent: rgb(0x002FA7, 1.0), accent_hover: rgb(0x0A3FC4, 1.0), accent_press: rgb(0x002380, 1.0)
+            picked: rgb(0x002FA7, 0.11), on_picked: rgb(0x002FA7, 1.0), alarm: rgb(0xB3261E, 1.0)
+        }
+    }
+}
+
+priv fn write(mut v: ui.View<Msg>, key: str, text: str, pt: f32, face: u8, color: ui.Color) {
+    let st = v.style(ui.Style { font: ui.Font.sized(pt, face), color: .Some(color) })
+    v.text(key, text, st)
+}
+
+priv fn heading(mut v: ui.View<Msg>, text: str, c: Colors) {
+    write(mut v, text, text, 12.0, ui.FACE_SEMIBOLD, c.muted)
+    v.describe_heading()
+}
+
+priv fn button(mut v: ui.View<Msg>, key: str, label: str, w: ui.Sizing, h: f32, c: Colors, move msg: Msg) {
+    let st = v.style(ui.Style {
+        bg: .Some(c.raised), hover_bg: .Some(c.hover), pressed_bg: .Some(c.press), border: .Some(c.line), border_w: 1.0
+        color: .Some(c.ink), radius: 7.0, pad: if w is .Hug { ui.Insets.xy(11.0, 0.0) } else { ui.Insets.unset() }, font: ui.Font.aligned(13.0, ui.FACE_MEDIUM, .Center)
+    })
+    v.button_box(key, label, w, .Fixed { pt: h }, st, move msg)
+}
+
+/// `n` equal cells of which one is picked.
+priv fn cell_style(mut v: ui.View<Msg>, on: bool, c: Colors) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(if on { c.picked } else { ui.Color.clear() }), hover_bg: .Some(if on { c.picked } else { c.hover }), pressed_bg: .Some(if on { c.picked } else { c.press })
+        // The picked cell keeps its color, so a rim shows where the keyboard is.
+        border: .Some(ui.Color.clear()), border_w: 1.5, hover_border: .Some(ui.Color.clear()), pressed_border: .Some(if on { c.on_picked } else { ui.Color.clear() })
+        radius: 7.0, color: .Some(if on { c.on_picked } else { c.ink }), font: ui.Font.aligned(12.0, if on { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }, .Center)
+    })
+}
+
+/// What to know about a model before picking it, and right after.
+pub fn model_note(s: State, model: bloodflux.Model) -> str {
+    if s.fetch is .Some(f) && f.model == model { return "Downloading, ${(f.share * 100.0).to_u64()}%" }
+    if !s.has(model) { return "Download, ${bloodflux.gigabytes(s.left[place(model)].bytes)}" }
+    if s.model == model && s.ready != .Some(model) && s.trouble is .None {
+        return if s.busy is .Some(b) && b.model != model { "For the next one" } else { "Loading…" }
+    }
+    match model { .Klein => "Fastest", .ZImage => "Better photos and text" }
+}
+
+priv fn models(mut v: ui.View<Msg>, s: State, c: Colors) {
+    let track = v.style(ui.Style { bg: .Some(c.track), radius: 9.0, pad: ui.Insets.xy(2.0, 2.0) })
+    v.row("models", ui.Box { style: track, gap: 2.0 }) { mut v =>
+        for model in bloodflux.MODELS {
+            let on = s.model == model
+            let st = cell_style(mut v, on, c)
+            let note = model_note(s, model)
+            v.col(model.name(), ui.Box { style: st, h: .Fixed { pt: 44.0 }, gap: 3.0, align: .Center, justify: .Center }) { mut v =>
+                write(mut v, "name", model.name(), 12.0, if on { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }, if on { c.on_picked } else { c.ink })
+                v.decorative()
+                write(mut v, "note", note, 11.0, ui.FACE_REGULAR, if on { c.on_picked } else { c.muted })
+                v.decorative()
+            }
+            v.on_click(.PickModel { model })
+            v.describe_label("${model.name()}, $note")
+            v.describe_radio(on)
+        }
+    }
+}
+
+priv fn shapes(mut v: ui.View<Msg>, s: State, c: Colors) {
+    let track = v.style(ui.Style { bg: .Some(c.track), radius: 9.0, pad: ui.Insets.xy(2.0, 2.0) })
+    v.row("shapes", ui.Box { style: track, gap: 2.0 }) { mut v =>
+        for i in 0..SHAPES.len() {
+            let shape = SHAPES[i]
+            let on = s.shape == shape
+            let (a, b) = shape.ratio()
+            let st = cell_style(mut v, on, c)
+            let ink = if on { c.on_picked } else { c.ink }
+            v.col_ix(i, ui.Box { style: st, h: .Fixed { pt: 52.0 }, gap: 5.0, align: .Center, justify: .Center }) { mut v =>
+                v.col("frame", ui.Box { w: .Fixed { pt: 20.0 }, h: .Fixed { pt: 20.0 }, align: .Center, justify: .Center }) { mut v =>
+                    let most = std.num.max(a, b).to_f32()
+                    let line = v.style(ui.Style { border: .Some(ink), border_w: 1.5, radius: 2.0 })
+                    v.stack("outline", ui.Box { style: line, w: .Fixed { pt: 20.0 * a.to_f32() / most }, h: .Fixed { pt: 20.0 * b.to_f32() / most } }) { mut _v => }
+                }
+                v.decorative()
+                write(mut v, "ratio", "$a:$b", 11.0, if on { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }, ink)
+                v.decorative()
+            }
+            v.on_click(.PickShape { shape })
+            v.describe_label("${shape.name()}, $a to $b")
+            v.describe_radio(on)
+        }
+    }
+}
+
+priv fn scales(mut v: ui.View<Msg>, s: State, c: Colors) {
+    let track = v.style(ui.Style { bg: .Some(c.track), radius: 9.0, pad: ui.Insets.xy(2.0, 2.0) })
+    v.row("scales", ui.Box { style: track, gap: 2.0 }) { mut v =>
+        for scale in SCALES {
+            let on = s.scale == scale
+            let st = cell_style(mut v, on, c)
+            v.button_box(scale.name(), scale.name(), .Fill, .Fixed { pt: 28.0 }, st, .PickScale { scale })
+            v.describe_radio(on)
+        }
+    }
+}
+
+priv fn stepper(mut v: ui.View<Msg>, s: State, c: Colors) {
+    let best = s.model.steps()
+    v.row("steps", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+        heading(mut v, "Steps", c)
+        write(mut v, "why", if s.steps < best { "faster, rougher" } else if s.steps > best { "slower" } else { "$best works best" }, 12.0, ui.FACE_REGULAR, c.muted)
+        v.spacer("push", .Fill, .Fixed { pt: 1.0 })
+        button(mut v, "fewer", "−", .Fixed { pt: 28.0 }, 26.0, c, .Steps { by: -1 })
+        v.describe_label("Fewer steps")
+        let n = v.style(ui.Style { font: ui.Font.aligned(13.0, ui.FACE_SEMIBOLD, .Center), color: .Some(c.ink) })
+        v.text_box("count", "${s.steps}", .Fixed { pt: 22.0 }, .Hug, n)
+        button(mut v, "more", "+", .Fixed { pt: 28.0 }, 26.0, c, .Steps { by: 1 })
+        v.describe_label("More steps")
+    }
+}
+
+priv fn seeds(mut v: ui.View<Msg>, s: State, c: Colors) {
+    v.col("seeds", ui.Box { gap: 8.0 }) { mut v =>
+        v.row("row", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+            heading(mut v, "Seed", c)
+            v.spacer("push", .Fill, .Fixed { pt: 1.0 })
+            let st = v.style(ui.Style { bg: .Some(c.field), border: .Some(c.line), border_w: 1.0, radius: 7.0, pad: ui.Insets.xy(8.0, 0.0), font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(if s.seed.value.is_empty() { c.muted } else { c.ink }) })
+            // An empty field shows its name, which is just what an empty seed means.
+            v.text_field("seed", "Random", s.seed, ui.FieldSpec { w: .Fixed { pt: 128.0 }, h: .Fixed { pt: 26.0 }, style: st }) { move change => .Seed { change } }
+            v.describe_label("Seed, empty for random")
+        }
+        v.row("hold", ui.Box { gap: 7.0, align: .Center, h: .Fixed { pt: 22.0 } }) { mut v =>
+            let on = s.hold
+            let box = v.style(ui.Style { bg: .Some(if on { c.accent } else { c.field }), border: .Some(if on { c.accent } else { c.edge }), border_w: 1.0, radius: 4.5 })
+            v.col("box", ui.Box { style: box, w: .Fixed { pt: 16.0 }, h: .Fixed { pt: 16.0 }, align: .Center, justify: .Center }) { mut v =>
+                if on { v.system_symbol("tick", "checkmark", 12.0, 9.5, 3, .Color { color: ui.Color.from_rgb(0xFFFFFF, 1.0) }) }
+            }
+            write(mut v, "say", "Keep this seed", 12.0, ui.FACE_REGULAR, c.ink)
+            v.decorative()
+        }
+        v.on_click(.Hold)
+        v.describe_label("Keep this seed")
+        v.describe_switch(s.hold)
+    }
+}
+
+/// How far the painting is, from 0 to 1.
+priv fn share(b: Busy) -> f32 {
+    if b.reading { return 0.03 }
+    (b.done.to_f32() + 0.15) / (b.steps.to_f32() + 0.6)
+}
+
+/// The command line's messages start small; a window's do not.
+priv fn capital(s: str) -> str {
+    if s.is_empty() || s.byte(0) < 'a' || s.byte(0) > 'z' { return s.clone() }
+    let out = ""
+    std.text.push_char(mut out, std.text.Char((s.byte(0) - 32).to_u32()))
+    out.push(s[1..s.len()])
+    out
+}
+
+priv fn progress_words(s: State) -> str {
+    let .Some(b) = s.busy else {
+        if s.fetch is .Some(f) && f.model == s.model { return if f.stopping { "Pausing…" } else { f.words.clone() } }
+        if s.trouble is .Some(why) { return capital(why) }
+        let left = s.left[place(s.model)]
+        return if left.files == 0 { "" } else if left.bytes == 0 { "Only a check of the files is left" } else if left.begun { "${bloodflux.gigabytes(left.bytes)} left to download" } else { "${s.model.name()} is not on this Mac yet" }
+    }
+    if b.stopping { return "Stopping…" }
+    if s.ready != .Some(b.model) { return "Loading ${b.model.name()}…" }
+    if b.reading { return "Reading the prompt…" }
+    if b.done == b.steps { "Finishing…" } else { "${b.model.name()}, step ${b.done + 1} of ${b.steps}" }
+}
+
+/// A thin bar, filled up to `share` of its length.
+priv fn rail(mut v: ui.View<Msg>, s: State, c: Colors, share: f32) {
+    let back = v.style(ui.Style { bg: .Some(c.rail), radius: 1.5 })
+    v.stack("rail", ui.Box { style: back, h: .Fixed { pt: 3.0 } }) { mut v =>
+        let bar = v.style(ui.Style { bg: .Some(if s.dark { c.on_picked } else { c.accent }), radius: 1.5 })
+        v.rect("bar", ui.Box { style: bar, w: .Fixed { pt: INNER * share }, h: .Fixed { pt: 3.0 } })
+        v.spring_size()
+    }
+    v.decorative()
+}
+
+/// The one button that does what comes next. Blue only when there is something to do.
+priv fn main_button(mut v: ui.View<Msg>, key: str, label: str, able: bool, c: Colors, move msg: Msg) {
+    let st = v.style(ui.Style {
+        bg: .Some(if able { c.accent } else { c.track }), hover_bg: .Some(if able { c.accent_hover } else { c.track }), pressed_bg: .Some(if able { c.accent_press } else { c.track })
+        color: .Some(if able { ui.Color.from_rgb(0xFFFFFF, 1.0) } else { c.muted }), radius: 9.0, font: ui.Font.aligned(14.0, ui.FACE_SEMIBOLD, .Center)
+    })
+    v.button_box(key, label, .Fill, .Fixed { pt: 36.0 }, st, move msg)
+}
+
+priv fn sidebar(mut v: ui.View<Msg>, s: State, c: Colors, prompt_h: f32) {
+    v.col("sidebar", ui.Box { w: .Fixed { pt: SIDEBAR }, h: .Fill, pad: ui.Insets { left: EDGE, top: PROMPT_Y - 24.0, right: EDGE, bottom: EDGE } }) { mut v =>
+        heading(mut v, "Prompt", c)
+        v.spacer("a", .Fill, .Fixed { pt: 24.0 - 15.0 })
+        // The text view of `mac.blood` lies exactly over this.
+        let paper = v.style(ui.Style { bg: .Some(c.field), border: .Some(c.line), border_w: 1.0, radius: 9.0, pad: ui.Insets { left: 10.0, top: 10.5, right: 10.0, bottom: 9.0 } })
+        v.col("paper", ui.Box { style: paper, h: .Fixed { pt: prompt_h } }) { mut v =>
+            if s.typed.is_empty() { write(mut v, "hint", "Describe a picture", 14.0, ui.FACE_REGULAR, c.muted) }
+        }
+        v.decorative()
+        v.spacer("b", .Fill, .Fixed { pt: 20.0 })
+        v.col("choices", ui.Box { gap: 18.0 }) { mut v =>
+            v.col("model", ui.Box { gap: 6.0 }) { mut v =>
+                heading(mut v, "Model", c)
+                models(mut v, s, c)
+            }
+            v.col("shape", ui.Box { gap: 6.0 }) { mut v =>
+                heading(mut v, "Shape", c)
+                shapes(mut v, s, c)
+            }
+            v.col("size", ui.Box { gap: 6.0 }) { mut v =>
+                let (w, h) = size_of(s.shape, s.scale)
+                v.row("title", ui.Box { gap: 6.0, align: .Baseline }) { mut v =>
+                    heading(mut v, "Size", c)
+                    v.spacer("push", .Fill, .Fixed { pt: 1.0 })
+                    write(mut v, "pixels", "$w × $h", 12.0, ui.FACE_REGULAR, c.muted)
+                }
+                scales(mut v, s, c)
+            }
+            stepper(mut v, s, c)
+            seeds(mut v, s, c)
+        }
+        v.spacer("rest", .Fill, .Fill)
+        v.col("go", ui.Box { gap: 8.0 }) { mut v =>
+            write(mut v, "progress", progress_words(s), 12.0, ui.FACE_REGULAR, if s.busy is .None && s.trouble is .Some(_) { c.alarm } else { c.muted })
+            v.describe_live_polite()
+            if s.busy is .Some(b) {
+                rail(mut v, s, c, share(b))
+                button(mut v, "stop", "Stop", .Fill, 36.0, c, .Stop)
+            } else if s.fetch is .Some(f) && f.model == s.model {
+                rail(mut v, s, c, std.num.max(f.share, 0.01f32))
+                button(mut v, "halt", "Pause Download", .Fill, 36.0, c, .Halt)
+            } else if !s.has(s.model) {
+                let left = s.left[place(s.model)]
+                main_button(mut v, "get", if left.begun { "Continue Download" } else { "Download ${bloodflux.gigabytes(left.bytes)}" }, s.fetch is .None, c, .Get)
+            } else {
+                main_button(mut v, "paint", "Paint  ⌘↩", s.can_paint(), c, .Paint)
+                v.describe_label("Paint")
+            }
+        }
+    }
+}
+
+/// The biggest `w` by `h` shape that fits, no bigger than the picture's own pixels.
+priv fn fit(w: u64, h: u64, room_w: f32, room_h: f32) -> ui.Size {
+    let k = std.num.min(std.num.min(room_w / w.to_f32(), room_h / h.to_f32()), 1.0f32)
+    ui.Size { w: std.f32.round(w.to_f32() * k), h: std.f32.round(h.to_f32() * k) }
+}
+
+/// `s` on one line, and if it is long only its first words, about `most` bytes of them.
+pub fn cut(s: str, most: u64) -> str {
+    let flat = s.replace("\n", " ")
+    if flat.len() <= most { return flat }
+    let end = flat.floor_char_boundary(most)
+    let at = end
+    while at > 0 && flat.byte(at) != ' ' { at -= 1 }
+    "${flat[0..if at == 0 { end } else { at }].trim()}…"
+}
+
+/// New stays where it is, gray while there is nothing to clear.
+priv fn new_button(mut v: ui.View<Msg>, s: State, c: Colors) {
+    if s.can_clear() { button(mut v, "new", "New", .Hug, 28.0, c, .New); return }
+    let none = ui.Color.clear()
+    let st = v.style(ui.Style { bg: .Some(none), hover_bg: .Some(none), pressed_bg: .Some(none), border: .Some(c.line), border_w: 1.0, color: .Some(c.muted), radius: 7.0, pad: ui.Insets.xy(11.0, 0.0), font: ui.Font.aligned(13.0, ui.FACE_MEDIUM, .Center) })
+    v.button_box("new", "New", .Hug, .Fixed { pt: 28.0 }, st, .New)
+    v.describe(ui.DISABLED, "")
+}
+
+priv fn actions(mut v: ui.View<Msg>, s: State, c: Colors) {
+    v.row("actions", ui.Box { h: .Fixed { pt: TOP }, gap: 8.0, align: .Center, pad: ui.Insets.xy(EDGE, 0.0) }) { mut v =>
+        new_button(mut v, s, c)
+        v.spacer("push", .Fill, .Fixed { pt: 1.0 })
+        if s.shown is .Some(ix) {
+            if s.said is .Some(words) { write(mut v, "said", words, 12.0, ui.FACE_REGULAR, c.muted); v.describe_live_polite() }
+            if s.pieces[ix].saved is .Some(_) { button(mut v, "reveal", "Show in Finder", .Hug, 28.0, c, .Reveal) }
+            button(mut v, "reuse", "Reuse Settings", .Hug, 28.0, c, .Reuse)
+            button(mut v, "copy", "Copy", .Hug, 28.0, c, .Copy)
+            button(mut v, "save", "Save…", .Hug, 28.0, c, .Save)
+        }
+    }
+}
+
+priv fn wall(mut v: ui.View<Msg>, s: State, c: Colors, room_w: f32, room_h: f32) {
+    let piece = s.shown
+    // After New the canvas is for the next picture, even while the last one is being called off.
+    let busy: Option<Busy> = if s.fresh { .None } else { s.busy }
+    let model = if piece is .Some(ix) { s.pieces[ix].order.model } else if busy is .Some(b) { b.model } else { s.model }
+    let (w, h) = if piece is .Some(ix) { (s.pieces[ix].w, s.pieces[ix].h) } else if busy is .Some(b) { (b.w, b.h) } else { size_of(s.shape, s.scale) }
+    let size = fit(w, h, room_w - 96.0, room_h - LABEL - 24.0)
+    // The label starts at the picture's left edge and may run on past its right one.
+    let idle = piece is .None && s.busy is .None
+    let extra = std.num.clamp(if idle { IDEA_W } else { 360.0f32 } - size.w, 0.0f32, std.num.max((room_w - size.w) / 2.0 - 8.0, 0.0f32))
+    let wide = size.w + extra
+    v.col("wall", ui.Box { w: .Fixed { pt: room_w }, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+        let canvas = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(paint_of(model), 1.0)), shadow_blur: if s.dark { 34.0 } else { 22.0 }, shadow_dy: if s.dark { 14.0 } else { 5.0 }, shadow_alpha: if s.dark { 0.6 } else { 0.2 }, radius: 2.0 })
+        v.stack("canvas", ui.Box { style: canvas, w: .Fixed { pt: size.w }, h: .Fixed { pt: size.h } }) { mut v =>
+            // Like the name on a tin of paint: it says whose color this is, until there is a picture.
+            v.col("tin", ui.Box { w: .Fixed { pt: size.w }, h: .Fixed { pt: size.h }, justify: .End, pad: ui.Insets.xy(16.0, 14.0) }) { mut v =>
+                write(mut v, "whose", model.name(), 13.0, ui.FACE_SEMIBOLD, ui.Color.from_rgb(0xFFFFFF, 1.0))
+                v.decorative()
+            }
+            for l in s.layers {
+                let fade = v.style(ui.Style { fade_enter: true, radius: 2.0 })
+                v.image_styled("layer ${l.key}", size, l.image, fade)
+                v.decorative()
+            }
+        }
+        v.describe_image(match piece { .Some(ix) => s.pieces[ix].order.prompt.clone(), .None => "Empty canvas" })
+        v.col("label", ui.Box { w: .Fixed { pt: wide + extra }, h: .Fixed { pt: LABEL }, gap: if idle { 1.0 } else { 2.0 }, pad: ui.Insets { left: extra, top: 18.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+            if piece is .Some(ix) {
+                let p = s.pieces[ix]
+                title(mut v, cut(p.order.prompt, (wide / 3.6).to_u64()), c.ink)
+                write(mut v, "facts", "${p.order.model.name()}   ${p.w} × ${p.h}   seed ${p.order.seed}   ${p.order.steps} step${if p.order.steps == 1 { "" } else { "s" }}   ${bloodflux.short(p.seconds)}\u{A0}s", 12.0, ui.FACE_REGULAR, c.muted)
+            } else if busy is .Some(_) {
+                title(mut v, cut(s.painting, (wide / 3.6).to_u64()), c.muted)
+            } else if idle && s.has(s.model) { ideas(mut v, c, wide) } else if idle {
+                title(mut v, "Download ${s.model.name()} to paint with it", c.ink)
+                write(mut v, "how", "Once, from Hugging Face. Other tools can share the files. Apache 2.0.", 12.0, ui.FACE_REGULAR, c.muted)
+            }
+        }
+    }
+}
+
+priv fn title(mut v: ui.View<Msg>, text: str, color: ui.Color) {
+    // Taller lines than usual, or the tails of the last one are cut off.
+    let st = v.style(ui.Style { font: ui.Font { line_height: 18.0, trim_line_height: false, ..ui.Font.sized(13.0, ui.FACE_MEDIUM) }, color: .Some(color) })
+    v.text("prompt", text, st)
+}
+
+priv fn ideas(mut v: ui.View<Msg>, c: Colors, wide: f32) {
+    write(mut v, "try", "Click one to paint it", 12.0, ui.FACE_SEMIBOLD, c.muted)
+    for i in 0..IDEAS.len() {
+        let st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(c.hover), pressed_bg: .Some(c.press), radius: 5.0, pad: ui.Insets { left: 5.0, top: 0.0, right: 7.0, bottom: 0.0 } })
+        v.row_ix(i, ui.Box { style: st, w: .Hug, h: .Fixed { pt: 22.0 }, gap: 6.0, align: .Center }) { mut v =>
+            v.system_symbol("brush", "paintbrush.pointed", 14.0, 11.0, 1, .Color { color: c.muted })
+            v.decorative()
+            write(mut v, "idea", cut(IDEAS[i].0, ((wide - 32.0) / 5.8).to_u64()), 12.0, ui.FACE_REGULAR, c.ink)
+            v.decorative()
+        }
+        v.on_click(.Try { ix: i })
+        v.describe_label("Paint: ${IDEAS[i].0}")
+    }
+}
+
+/// This session's pictures, newest first.
+priv fn strip(mut v: ui.View<Msg>, s: State, c: Colors) {
+    v.scroll("strip", ui.Box { w: .Fixed { pt: STRIP }, h: .Fill, pad: ui.Insets { left: 8.0, top: 0.0, right: 12.0, bottom: EDGE } }) { mut v =>
+        // A scroll does not center what is in it.
+        v.col("pictures", ui.Box { w: .Fixed { pt: STRIP - 20.0 }, gap: 10.0, align: .Center }) { mut v =>
+            let n = s.pieces.len()
+            // Which model made which only matters once there are two.
+            let mixed = false
+            for p in s.pieces { if p.order.model != s.pieces[0].order.model { mixed = true } }
+            for i in 0..n {
+                let p = s.pieces[n - 1 - i]
+                v.col_ix(p.order.id, ui.Box { w: .Hug, gap: 1.0, align: .Center }) { mut v =>
+                    thumb(mut v, s, c, n - 1 - i)
+                    if mixed {
+                        write(mut v, "by", match p.order.model { .Klein => "klein", .ZImage => "Z-Image" }, 11.0, ui.FACE_REGULAR, c.muted)
+                        v.decorative()
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn thumb(mut v: ui.View<Msg>, s: State, c: Colors, ix: u64) {
+    let p = s.pieces[ix]
+    let on = s.shown == .Some(ix)
+    let ring = v.style(ui.Style { border: .Some(if on { c.on_picked } else { ui.Color.clear() }), hover_border: .Some(if on { c.on_picked } else { c.line }), border_w: 2.0, radius: 7.0 })
+    let size = ui.Size { w: p.thumb_w.to_f32() * 0.4, h: p.thumb_h.to_f32() * 0.4 }
+    v.col("ring", ui.Box { style: ring, w: .Fixed { pt: size.w + 8.0 }, h: .Fixed { pt: size.h + 8.0 }, align: .Center, justify: .Center }) { mut v =>
+        let st = v.style(ui.Style { radius: 3.0 })
+        v.image_styled("thumb", size, p.thumb, st)
+        v.decorative()
+    }
+    v.on_click(.Show { ix })
+    v.describe_label("${cut(p.order.prompt, 80)}, ${p.order.model.name()}")
+}
+
+/// How tall the prompt is in a window `h` high: it takes what the settings leave.
+pub fn prompt_height(h: f32) -> f32 { std.f32.round(std.num.clamp(h - 561.0, 119.0, 320.0)) }
+
+pub fn draw(_id: ui.app.Main, s: State, mut v: ui.View<Msg>) {
+    let c = colors(s.dark)
+    let (w, h) = (v.width(), v.height())
+    // Room for the strip opens with the first painting, so the finished picture does not jump.
+    let strip_w = STRIP * v.spring("strip", if s.pieces.is_empty() && s.busy is .None { 0.0 } else { 1.0 }, motion.SETTLE)
+    // The two sides are nearly the same gray when the system is light.
+    let border = if s.dark { 0.0f32 } else { 1.0 }
+    let room = w - SIDEBAR - border
+    v.row("window", ui.Box.fill()) { mut v =>
+        sidebar(mut v, s, c, prompt_height(h))
+        if !s.dark {
+            let st = v.style(ui.Style { bg: .Some(c.rail) })
+            v.rect("border", ui.Box { style: st, w: .Fixed { pt: border }, h: .Fill })
+            v.decorative()
+        }
+        v.col("gallery", ui.Box { w: .Fixed { pt: room }, h: .Fill }) { mut v =>
+            actions(mut v, s, c)
+            v.row("below", ui.Box { h: .Fill }) { mut v =>
+                wall(mut v, s, c, room - strip_w, h - TOP)
+                if !s.pieces.is_empty() { strip(mut v, s, c) }
+            }
+        }
+    }
+}

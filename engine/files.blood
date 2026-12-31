@@ -1,0 +1,152 @@
+/// The files each model is made of, and where they are on this Mac: in the folder that Hugging Face's
+/// tools use too, laid out the same way, so each model is on the disk only once.
+namespace bloodflux
+
+/// One file of a model as it was published. `id` is Hugging Face's name for what is in it: the
+/// SHA-256 of a big file, the Git object name of a small one. Both can be checked.
+pub struct File { path: str, bytes: u64, id: str }
+
+/// The versions this program was written for.
+pub fn Model.version(m: Model) -> str {
+    match m { .Klein => "e7b7dc27f91deacad38e78976d1f2b499d76a294", .ZImage => "f332072aa78be7aecdf3ee76d5c247082da564a6" }
+}
+
+const KLEIN_OWN: [File; 4] = [
+    File { path: "transformer/diffusion_pytorch_model.safetensors", bytes: 7_751_109_744, id: "9f29f9edcfdae452a653ffb51a534ca4decd389952c225724ff3b94042612a6e" }
+    File { path: "vae/diffusion_pytorch_model.safetensors", bytes: 168_120_878, id: "ca70d2202afe6415bdbcb8793ba8cd99fd159cfe6192381504d6c4d3036e0f04" }
+    File { path: "tokenizer/vocab.json", bytes: 2_776_833, id: "4783fe10ac3adce15ac8f358ef5462739852c569" }
+    File { path: "tokenizer/tokenizer_config.json", bytes: 5_404, id: "ddaf69808214a44fdd26d3785b66c1367c78277a" }
+]
+
+const KLEIN_TEXT: [File; 2] = [
+    File { path: "text_encoder/model-00001-of-00002.safetensors", bytes: 4_967_215_360, id: "8c0506e7f4936fa7e26183a4fd8da4e2bdbc5990ba64ae441f965d51228f36ea" }
+    File { path: "text_encoder/model-00002-of-00002.safetensors", bytes: 3_077_766_632, id: "82f2bd839378541b0557bfabaf37c7d3d637071fdcb73302dedd7cf61162ce07" }
+]
+
+const ZIMAGE_OWN: [File; 6] = [
+    File { path: "transformer/diffusion_pytorch_model-00001-of-00003.safetensors", bytes: 9_973_693_184, id: "95facd593e2549e8252acb571c653d57f7ddb7f1060d4e81712f152555a88804" }
+    File { path: "transformer/diffusion_pytorch_model-00002-of-00003.safetensors", bytes: 9_973_714_824, id: "a4bbe43ee184a1fb5af4b412d27555f532893bdc3165b1149e304ed82b5d7015" }
+    File { path: "transformer/diffusion_pytorch_model-00003-of-00003.safetensors", bytes: 4_672_282_880, id: "aba4e37a590e63210878160a718d916d80398f4e1f78ab6c9b2b2a00d92769fa" }
+    File { path: "vae/diffusion_pytorch_model.safetensors", bytes: 167_666_902, id: "f5b59a26851551b67ae1fe58d32e76486e1e812def4696a4bea97f16604d40a3" }
+    File { path: "tokenizer/vocab.json", bytes: 2_776_833, id: "4783fe10ac3adce15ac8f358ef5462739852c569" }
+    File { path: "tokenizer/tokenizer_config.json", bytes: 9_732, id: "417d038a63fa3de29cfde265caedae14d1a58d92" }
+]
+
+const ZIMAGE_TEXT: [File; 3] = [
+    File { path: "text_encoder/model-00001-of-00003.safetensors", bytes: 3_957_900_840, id: "328a91d3122359d5547f9d79521205bc0a46e1f79a792dfe650e99fc2d651223" }
+    File { path: "text_encoder/model-00002-of-00003.safetensors", bytes: 3_987_450_520, id: "6cd087b316306a68c562436b5492edbcf6e16c6dba3a1308279caa5a58e21ca5" }
+    File { path: "text_encoder/model-00003-of-00003.safetensors", bytes: 99_630_640, id: "7ca841ee75b9c61267c0c6148fd8d096d3d21b6d3e161256a9b878154f91fc52" }
+]
+
+/// The files only this model has.
+pub fn Model.own_files(m: Model) -> Vec<File> { match m { .Klein => [f.clone() for f in KLEIN_OWN], .ZImage => [f.clone() for f in ZIMAGE_OWN] } }
+
+/// The text model. Both have the same one in every layer that is used, split into files differently.
+pub fn Model.text_files(m: Model) -> Vec<File> { match m { .Klein => [f.clone() for f in KLEIN_TEXT], .ZImage => [f.clone() for f in ZIMAGE_TEXT] } }
+
+/// Where everything a model needs is.
+pub struct Place {
+    folder: str
+    /// Whose text model it uses, and the folder of that.
+    text: Model
+    text_folder: str
+}
+
+/// The folder a variable names; `~` in it is the home folder.
+priv fn folder_in(name: str) -> Option<str> needs { std.sys.Env } {
+    let .Some(path) = std.sys.Env.var(name) else { return .None }
+    if path.is_empty() { return .None }
+    .Some(if path == "~" || path.starts_with("~/") { "${std.sys.Env.var("HOME") ?? ""}${path[1..]}" } else { path })
+}
+
+/// Where Hugging Face's tools keep what they download. They read the same variables.
+pub fn hub_folder() -> str needs { std.sys.Env } {
+    for name in ["HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE"] { if folder_in(name) is .Some(hub) { return hub } }
+    if folder_in("HF_HOME") is .Some(home) { return "$home/hub" }
+    "${folder_in("XDG_CACHE_HOME") ?? "${std.sys.Env.var("HOME") ?? ""}/.cache"}/huggingface/hub"
+}
+
+/// Where downloads come from, without a slash at the end. The variable is for mirrors.
+pub fn hub_site() -> str needs { std.sys.Env } {
+    let site = std.sys.Env.var("HF_ENDPOINT") ?? ""
+    if site.is_empty() { return "https://huggingface.co" }
+    if site.ends_with("/") { site[0..site.len() - 1].clone() } else { site }
+}
+
+fn Model.home(m: Model, hub: str) -> str { "$hub/models--${m.repo().replace("/", "--")}" }
+
+/// Bytes in the file at `path`; none if it is not there.
+fn size_at(path: str) -> Option<u64> needs { std.sys.Fs } {
+    // A link that leads nowhere is as good as no file.
+    let .Ok(real) = try std.sys.Fs.resolve(path) else { return .None }
+    let .Ok(it) = try std.sys.Fs.stat(real) else { return .None }
+    .Some(it.len)
+}
+
+/// The folder of a version of `m` that has all of `files`.
+priv fn Model.folder_with(m: Model, hub: str, files: Vec<File>) -> Option<str> needs { std.sys.Fs } {
+    let home = m.home(hub)
+    let newest = (try std.sys.Fs.read_text("$home/refs/main")).ok() ?? ""
+    for version in [newest.trim(), m.version()] {
+        if version.is_empty() { continue }
+        let folder = "$home/snapshots/$version"
+        let whole = for f in files { if size_at("$folder/${f.path}") != .Some(f.bytes) { break false } } else { true }
+        if whole { return .Some(folder) }
+    }
+    .None
+}
+
+/// Where `m` is on this Mac, if all of it is.
+pub fn Model.find(m: Model, hub: str) -> Option<Place> needs { std.sys.Fs } {
+    let .Some(folder) = m.folder_with(hub, m.own_files()) else { return .None }
+    // Its own text model first, then the other model's.
+    for pass in 0..2 { for text in MODELS {
+        if (text == m) != (pass == 0) { continue }
+        if text.folder_with(hub, text.text_files()) is .Some(text_folder) { return .Some(Place { folder, text, text_folder }) }
+    } }
+    .None
+}
+
+/// The files of `m` that are not on this Mac yet.
+pub fn Model.missing(m: Model, hub: str) -> Vec<File> needs { std.sys.Fs } {
+    let out: Vec<File> = []
+    if m.find(hub) is .Some(_) { return out }
+    let have_text = false
+    for text in MODELS { if text.folder_with(hub, text.text_files()) is .Some(_) { have_text = true } }
+    let folder = "${m.home(hub)}/snapshots/${m.version()}"
+    let needed = m.own_files()
+    if !have_text { for f in m.text_files() { needed.push(f.clone()) } }
+    for f in needed { if size_at("$folder/${f.path}") != .Some(f.bytes) { out.push(f.clone()) } }
+    out
+}
+
+/// Where a file is while it comes in. Other tools use names of their own, so they never write to it.
+fn File.part(file: File, blobs: str) -> str { "$blobs/${file.id}.bloodflux.incomplete" }
+
+/// Bytes of `file` that an earlier download got.
+fn File.begun(file: File, blobs: str) -> u64 needs { std.sys.Fs } {
+    if size_at("$blobs/${file.id}") is .Some(n) { return n }
+    std.num.min(size_at(file.part(blobs)) ?? 0, file.bytes)
+}
+
+/// What is still to get before a model can paint: how many files, and how many bytes of them. There may be
+/// none of the bytes left, and still files that were not checked.
+@derive(Copy, Eq)
+pub struct Rest { files: u64 = 0, bytes: u64 = 0, begun: bool = false }
+
+pub fn Model.left(m: Model, hub: str) -> Rest needs { std.sys.Fs } {
+    let rest = Rest {}
+    for f in m.missing(hub) {
+        let have = std.num.min(f.begun("${m.home(hub)}/blobs"), f.bytes)
+        rest.files += 1
+        rest.bytes += f.bytes - have
+        if have > 0 { rest.begun = true }
+    }
+    rest
+}
+
+/// `15966994851` -> `16.0 GB`.
+pub fn gigabytes(n: u64) -> str {
+    let tenths = (n + 50_000_000) / 100_000_000
+    "${tenths / 10}.${tenths % 10} GB"
+}

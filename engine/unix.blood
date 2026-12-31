@@ -1,0 +1,143 @@
+/// What a download needs from macOS: its curl, hashes, and the room on a disk.
+namespace bloodflux
+
+const TERMINATE: i32 = 15
+/// `POSIX_SPAWN_CLOEXEC_DEFAULT`: the new process gets only the files that are handed to it.
+const CLOSE_OTHERS: i16 = 0x4000
+const READABLE: i32 = 1
+
+/// Bytes of curl's complaints that are kept.
+const MOST_WORDS: u64 = 1000
+
+/// Bytes hashed at a time.
+const HASH_PIECE: u64 = 4 << 20
+
+pub shareable extern service Unix {
+    fn spawn(@ptr mut pid: [i32], program: std.ffi.CStr, @ptr actions: [u64], @ptr attributes: [u64], @ptr args: [u64], env: u64) -> i32 = "posix_spawn"
+    fn new_actions(@ptr mut a: [u64]) -> i32 = "posix_spawn_file_actions_init"
+    fn add_copy(@ptr mut a: [u64], from: i32, to: i32) -> i32 = "posix_spawn_file_actions_adddup2"
+    fn free_actions(@ptr mut a: [u64]) -> i32 = "posix_spawn_file_actions_destroy"
+    fn new_attributes(@ptr mut a: [u64]) -> i32 = "posix_spawnattr_init"
+    fn set_flags(@ptr mut a: [u64], flags: i16) -> i32 = "posix_spawnattr_setflags"
+    fn free_attributes(@ptr mut a: [u64]) -> i32 = "posix_spawnattr_destroy"
+    fn pipe(@ptr mut ends: [i32]) -> i32 = "pipe"
+    /// Waits until there is something to read.
+    fn poll(@ptr mut what: [i32], n: u32, ms: i32) -> i32 = "poll"
+    fn read(fd: i32, @ptr mut to: [u8], n: u64) -> i64 = "read"
+    fn close(fd: i32) -> i32 = "close"
+    fn wait(pid: i32, @ptr mut status: [i32], how: i32) -> i32 = "waitpid"
+    fn kill(pid: i32, signal: i32) -> i32 = "kill"
+    fn text(s: std.ffi.CStr) -> u64 = "strdup"
+    fn free(at: u64) = "free"
+    fn env_at() -> u64 = "_NSGetEnviron"
+    fn peek(@ptr mut to: [u64], at: u64, n: u64) -> u64 = "memcpy"
+
+    fn sha256_start(@ptr mut c: [u64]) -> i32 = "CC_SHA256_Init"
+    fn sha256_add(@ptr mut c: [u64], @ptr from: [u8], n: u32) -> i32 = "CC_SHA256_Update"
+    fn sha256_end(@ptr mut out: [u8], @ptr mut c: [u64]) -> i32 = "CC_SHA256_Final"
+    fn sha1_start(@ptr mut c: [u64]) -> i32 = "CC_SHA1_Init"
+    fn sha1_add(@ptr mut c: [u64], @ptr from: [u8], n: u32) -> i32 = "CC_SHA1_Update"
+    fn sha1_end(@ptr mut out: [u8], @ptr mut c: [u64]) -> i32 = "CC_SHA1_Final"
+    fn disk_room(path: std.ffi.CStr, @ptr mut out: [u64]) -> i32 = "statvfs"
+}
+
+/// A curl at work: the process, and where to read what it gets and what it complains about.
+@derive(Copy)
+struct Curl { pid: i32, output: i32, words: i32 }
+
+/// Starts macOS's own curl, which knows certificates, proxies and redirects. If this program ends, so
+/// does curl: nobody reads any more.
+fn Curl.start(args: Vec<str>) -> Curl needs { Unix } fails { Trouble } {
+    let (out, err): ([i32; 2], [i32; 2]) = ([0, 0], [0, 0])
+    if Unix.pipe(mut out) != 0 { fail Trouble { why: "curl does not start" } }
+    if Unix.pipe(mut err) != 0 {
+        for fd in out { let _ = Unix.close(fd) }
+        fail Trouble { why: "curl does not start" }
+    }
+    let argv: Vec<u64> = []
+    provide { std.mem.Arena } {
+        for a in args { argv.push(Unix.text(std.ffi.CStr.from_str(a) catch { std.Malformed { .. } => c"" })) }
+    }
+    argv.push(0)
+    let (env, actions, attributes, pid): ([u64; 1], [u64; 1], [u64; 1], [i32; 1]) = ([0], [0], [0], [0])
+    let _ = Unix.peek(mut env, Unix.env_at(), 8)
+    let _ = Unix.new_actions(mut actions)
+    let _ = Unix.add_copy(mut actions, out[1], 1)
+    let _ = Unix.add_copy(mut actions, err[1], 2)
+    let _ = Unix.new_attributes(mut attributes)
+    let _ = Unix.set_flags(mut attributes, CLOSE_OTHERS)
+    let code = Unix.spawn(mut pid, c"/usr/bin/curl", actions, attributes, argv, env[0])
+    let _ = Unix.free_actions(mut actions)
+    let _ = Unix.free_attributes(mut attributes)
+    for a in argv { Unix.free(a) }
+    for fd in [out[1], err[1]] { let _ = Unix.close(fd) }
+    if code != 0 {
+        for fd in [out[0], err[0]] { let _ = Unix.close(fd) }
+        fail Trouble { why: "curl does not start" }
+    }
+    Curl { pid: pid[0], output: out[0], words: err[0] }
+}
+
+/// The next bytes of the file, at most `most`; 0 when curl has ended, and none if nothing came yet.
+fn Curl.next(c: Curl, mut to: Vec<u8>, most: u64) -> Option<u64> needs { Unix } {
+    let what: [i32; 2] = [c.output, READABLE]
+    if Unix.poll(mut what, 1, 200) == 0 { return .None }
+    .Some(std.num.max(Unix.read(c.output, mut to, most), 0).to_u64())
+}
+
+/// Ends curl, and returns what it complained about.
+fn Curl.stop(c: Curl) -> str needs { Unix } {
+    let _ = Unix.kill(c.pid, TERMINATE)
+    let status: [i32; 1] = [0]
+    let _ = Unix.wait(c.pid, mut status, 0)
+    let said: Vec<u8> = Vec.filled(MOST_WORDS, 0)
+    let n = std.num.max(Unix.read(c.words, mut said, MOST_WORDS), 0).to_u64()
+    for fd in [c.output, c.words] { let _ = Unix.close(fd) }
+    (try std.text.from_utf8_slice(said[0..n])).ok() ?? ""
+}
+
+priv fn hex(bytes: [u8]) -> str {
+    let out = ""
+    let digits = "0123456789abcdef"
+    for b in bytes { for d in [b >> 4, b & 15] { out.push(digits[d.to_u64()..d.to_u64() + 1]) } }
+    out
+}
+
+/// Whether the file at `path` is what `id` names. Gives up when `f` is stopped.
+fn is_whole(path: str, bytes: u64, id: str, f: Fetch) -> bool needs { std.sys.Fs, Unix } fails { std.sys.IoError } {
+    let big = id.len() == 64
+    let c: [u64; 16] = [0; 16]
+    if big { let _ = Unix.sha256_start(mut c) } else {
+        let _ = Unix.sha1_start(mut c)
+        // Git puts this before the contents.
+        let head = std.bytes.of_str("blob $bytes")
+        head.push(0)
+        let _ = Unix.sha1_add(mut c, head, head.len().to_u32())
+    }
+    let file = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move file)
+    let at: u64 = 0
+    let part = std.bytes.Bytes.with_capacity(HASH_PIECE)
+    while at < bytes {
+        if f.stopped() { return false }
+        part.clear()
+        let n = std.sys.Fs.read_at(file, at, HASH_PIECE, mut part)?
+        if n == 0 { return false }
+        if big { let _ = Unix.sha256_add(mut c, part.view_of(), n.to_u32()) } else { let _ = Unix.sha1_add(mut c, part.view_of(), n.to_u32()) }
+        at += n
+    }
+    let out: [u8; 32] = [0; 32]
+    if big { let _ = Unix.sha256_end(mut out, mut c) } else { let _ = Unix.sha1_end(mut out, mut c) }
+    hex(out[0..if big { 32 } else { 20 }]) == id
+}
+
+/// Free bytes on the disk that `folder` is on.
+fn room(folder: str) -> u64 needs { Unix } {
+    let s: [u64; 8] = [0; 8]
+    provide { std.mem.Arena } {
+        let c = std.ffi.CStr.from_str(folder) catch { std.Malformed { .. } => return std.u64.MAX }
+        // `struct statvfs`: the block size is its second word, the free blocks half of the fourth.
+        if Unix.disk_room(c, mut s) != 0 { return std.u64.MAX }
+    }
+    s[1] * (s[3] & 0xFFFFFFFF)
+}

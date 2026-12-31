@@ -1,0 +1,260 @@
+/// The part of Metal the generator uses, called through the Objective-C runtime with no C shim.
+namespace bloodflux
+
+/// An Objective-C object that lives as long as the process, or belongs to the open autorelease pool.
+@derive(Copy)
+@repr(transparent) pub struct Obj { priv raw: u64 }
+
+@derive(Copy)
+@repr(transparent) pub struct Pool { priv raw: u64 }
+
+/// `MTLSize`.
+@derive(Copy)
+@repr(C) pub struct Size { pub w: u64, pub h: u64, pub d: u64 }
+
+/// The numbers every kernel gets; `Args` in `kernels.blood` says what each one means.
+@derive(Copy)
+@repr(C) pub struct Args {
+    pub m: u32 = 0
+    pub n: u32 = 0
+    pub k: u32 = 0
+    pub span: u32 = 0
+    pub heads: u32 = 0
+    pub share: u32 = 1
+    pub len: u32 = 0
+    pub w: u32 = 0
+    pub h: u32 = 0
+    pub x: f32 = 0.0
+    pub seed_high: u32 = 0
+    pub seed_low: u32 = 0
+}
+
+/// A place in GPU memory: a buffer and a byte offset into it.
+@derive(Copy)
+pub struct Buf { obj: Obj, at: u64 = 0 }
+
+/// The same buffer, `bytes` further on.
+pub fn Buf.skip(b: Buf, bytes: u64) -> Buf { Buf { obj: b.obj, at: b.at + bytes } }
+
+/// Reading files straight into GPU memory, from any thread.
+pub shareable extern service Disk {
+    fn read_file(fd: i32, to: u64, n: u64, at: i64) -> i64 = "pread"
+}
+
+/// Metal's devices, queues and buffers may be used from any thread.
+pub shareable extern service Mtl {
+    fn default_device() -> Option<Obj> = "MTLCreateSystemDefaultDevice"
+    fn pool_push() -> Pool = "objc_autoreleasePoolPush"
+    fn pool_pop(p: Pool) = "objc_autoreleasePoolPop"
+    fn release(o: Obj) = "objc_release"
+    fn copy_in(to: std.ffi.MutPtr<u8>, @ptr from: [u8], n: u64) -> std.ffi.MutPtr<u8> = "memcpy"
+    fn copy_out(@ptr mut to: [u8], from: std.ffi.MutPtr<u8>, n: u64) -> std.ffi.MutPtr<u8> = "memcpy"
+    fn copy_out_floats(@ptr mut to: [f32], from: std.ffi.MutPtr<u8>, n: u64) -> std.ffi.MutPtr<u8> = "memcpy"
+    fn copy_out_shorts(@ptr mut to: [u16], from: std.ffi.MutPtr<u8>, n: u64) -> std.ffi.MutPtr<u8> = "memcpy"
+    fn copy_words(to: std.ffi.MutPtr<u8>, @ptr from: [u32], n: u64) -> std.ffi.MutPtr<u8> = "memcpy"
+    fn copy_floats(to: std.ffi.MutPtr<u8>, @ptr from: [f32], n: u64) -> std.ffi.MutPtr<u8> = "memcpy"
+    fn open_file(path: std.ffi.CStr, flags: i32) -> i32 fails { std.os.Errno } = "open"
+    fn close_file(fd: i32) -> i32 = "close"
+
+    @objc_class("NSString") fn string_class() -> Obj
+    @objc("stringWithUTF8String:") fn string(cls: Obj, s: std.ffi.CStr) -> Obj
+    @objc("UTF8String") fn utf8(s: Obj) -> std.ffi.CStr
+    @objc("precomposedStringWithCanonicalMapping") fn composed(s: Obj) -> Obj
+    @objc("localizedDescription") fn describe(e: Obj) -> Obj
+
+    @objc("newCommandQueue") fn new_queue(d: Obj) -> Obj
+    @objc("newBufferWithLength:options:") fn new_buffer(d: Obj, len: u64, options: u64) -> Option<Obj>
+    @objc("contents") fn contents(b: Obj) -> std.ffi.MutPtr<u8>
+    @objc("contents") fn address(b: Obj) -> u64
+    @objc_class("MTLCompileOptions") fn options_class() -> Obj
+    @objc("new") fn new_options(cls: Obj) -> Obj
+    @objc("setLanguageVersion:") fn set_language(o: Obj, version: u64)
+    @objc("newLibraryWithSource:options:error:") fn new_library(d: Obj, src: Obj, options: Obj, @ptr mut err: [u64]) -> Option<Obj>
+    @objc("newFunctionWithName:") fn new_function(l: Obj, name: Obj) -> Option<Obj>
+    @objc("newComputePipelineStateWithFunction:error:") fn new_pipeline(d: Obj, f: Obj, @ptr mut err: [u64]) -> Option<Obj>
+
+    @objc("commandBufferWithUnretainedReferences") fn command_buffer(q: Obj) -> Obj
+    @objc("computeCommandEncoderWithDispatchType:") fn compute_encoder(cb: Obj, kind: u64) -> Obj
+    @objc("setComputePipelineState:") fn set_pipeline(e: Obj, p: Obj)
+    @objc("setBuffer:offset:atIndex:") fn set_buffer(e: Obj, b: Obj, offset: u64, index: u64)
+    @objc("setBytes:length:atIndex:") fn set_args(e: Obj, a: Args, len: u64, index: u64)
+    @objc("dispatchThreadgroups:threadsPerThreadgroup:") fn dispatch(e: Obj, move groups: Size, move threads: Size)
+    @objc("memoryBarrierWithScope:") fn barrier(e: Obj, scope: u64)
+    @objc("endEncoding") fn end_encoding(e: Obj)
+    @objc("commit") fn commit(cb: Obj)
+    @objc("waitUntilCompleted") fn wait(cb: Obj)
+    @objc("error") fn error_of(cb: Obj) -> Option<Obj>
+    @objc("GPUStartTime") fn gpu_start(cb: Obj) -> f64
+    @objc("GPUEndTime") fn gpu_end(cb: Obj) -> f64
+}
+
+/// Metal or the model files refused something; `why` says what.
+@derive(Show)
+pub struct Trouble { pub why: str }
+
+/// Work being written down for the GPU.
+@derive(Copy)
+priv struct Open { cb: Obj, enc: Obj, pool: Pool }
+
+pub struct Gpu {
+    dev: Obj
+    queue: Obj
+    lib: Obj
+    pipes: Map<str, Obj>
+    open: Option<Open>
+    /// Seconds per kernel. With `timed`, every call runs alone, so the total is slower than usual.
+    spent: Map<str, f64>
+    timed: bool = false
+}
+
+const ARGS_BYTES: u64 = 48
+const ARGS_SLOT: u64 = 10
+
+priv fn ns(s: str) -> Obj needs { Mtl } fails { Trouble } {
+    provide { std.mem.Arena } {
+        let c = std.ffi.CStr.from_str(s) catch { std.Malformed { .. } => fail Trouble { why: "text holds a NUL byte" } }
+        Mtl.string(Mtl.string_class(), c)
+    }
+}
+
+priv fn told(err: [u64; 1]) -> str needs { Mtl } {
+    if err[0] == 0 { return "unknown Metal error" }
+    Mtl.utf8(Mtl.describe(Obj { raw: err[0] })).to_str() ?? "unknown Metal error"
+}
+
+pub fn Gpu.open(source: str) -> Gpu needs { Mtl } fails { Trouble } {
+    let .Some(dev) = Mtl.default_device() else { fail Trouble { why: "this Mac has no Metal GPU" } }
+    let pool = Mtl.pool_push()
+    defer Mtl.pool_pop(pool)
+    let options = Mtl.new_options(Mtl.options_class())
+    // Metal 4.0, the first version with matrix hardware.
+    Mtl.set_language(options, 0x40000)
+    let err: [u64; 1] = [0]
+    let .Some(lib) = Mtl.new_library(dev, ns(source)?, options, mut err) else { fail Trouble { why: told(err) } }
+    Gpu { dev, queue: Mtl.new_queue(dev), lib, pipes: Map.new(), open: .None, spent: Map.new() }
+}
+
+priv fn Gpu.pipe(mut g: Gpu, name: str) -> Obj needs { Mtl } fails { Trouble } {
+    if g.pipes.lookup(name) is .Some(p) { return p }
+    let .Some(f) = Mtl.new_function(g.lib, ns(name)?) else { fail Trouble { why: "no kernel named $name" } }
+    let err: [u64; 1] = [0]
+    let .Some(p) = Mtl.new_pipeline(g.dev, f, mut err) else { fail Trouble { why: "$name: ${told(err)}" } }
+    g.pipes.insert(name.clone(), p)
+    p
+}
+
+/// `bytes` of fresh GPU memory, all zero.
+pub fn Gpu.alloc(g: Gpu, bytes: u64) -> Buf needs { Mtl } fails { Trouble } {
+    let .Some(obj) = Mtl.new_buffer(g.dev, std.num.max(bytes, 16), 0) else { fail Trouble { why: "no GPU memory left for $bytes bytes" } }
+    Buf { obj }
+}
+
+/// Gives back memory from `alloc`; the GPU must be done with it.
+pub fn Gpu.free(_g: Gpu, b: Buf) needs { Mtl } { Mtl.release(b.obj) }
+
+/// Fresh GPU memory with `xs` in it.
+pub fn Gpu.bytes(g: Gpu, xs: [u8]) -> Buf needs { Mtl } fails { Trouble } {
+    let b = g.alloc(xs.len())?
+    let _ = Mtl.copy_in(Mtl.contents(b.obj), xs, xs.len())
+    b
+}
+
+/// The same for 32-bit floating-point numbers.
+pub fn Gpu.floats(g: Gpu, xs: [f32]) -> Buf needs { Mtl } fails { Trouble } {
+    let b = g.alloc(xs.len() * 4)?
+    let _ = Mtl.copy_floats(Mtl.contents(b.obj), xs, xs.len() * 4)
+    b
+}
+
+/// Writes `xs` to the start of `b`, which must come from `alloc` with no offset.
+pub fn Gpu.words(_g: Gpu, b: Buf, xs: [u32]) needs { Mtl } requires b.at == 0 {
+    let _ = Mtl.copy_words(Mtl.contents(b.obj), xs, xs.len() * 4)
+}
+
+/// The same for 32-bit floating-point numbers.
+pub fn Gpu.fill(_g: Gpu, b: Buf, xs: [f32]) needs { Mtl } requires b.at == 0 {
+    let _ = Mtl.copy_floats(Mtl.contents(b.obj), xs, xs.len() * 4)
+}
+
+/// The first `n` bytes of `b`, which must come from `alloc` with no offset.
+pub fn Gpu.read(_g: Gpu, b: Buf, n: u64) -> Vec<u8> needs { Mtl } requires b.at == 0 {
+    let out = Vec.filled(n, 0u8)
+    let _ = Mtl.copy_out(mut out, Mtl.contents(b.obj), n)
+    out
+}
+
+/// The first `n` 32-bit numbers of `b`, which must come from `alloc` with no offset.
+pub fn Gpu.read_floats(_g: Gpu, b: Buf, n: u64) -> Vec<f32> needs { Mtl } requires b.at == 0 {
+    let out = Vec.filled(n, 0.0f32)
+    let _ = Mtl.copy_out_floats(mut out, Mtl.contents(b.obj), n * 4)
+    out
+}
+
+/// The same for 16-bit numbers in the model's own format, the high half of a 32-bit one.
+pub fn Gpu.read_halves(_g: Gpu, b: Buf, n: u64) -> Vec<f32> needs { Mtl } requires b.at == 0 {
+    let raw = Vec.filled(n, 0u16)
+    let _ = Mtl.copy_out_shorts(mut raw, Mtl.contents(b.obj), n * 2)
+    [std.f32.from_bits(raw[i].to_u32() << 16) for i in 0..n]
+}
+
+/// Writes down one kernel call: `gx * gy * gz` groups of `threads` threads.
+pub fn Gpu.run(mut g: Gpu, name: str, bufs: [Buf], a: Args, gx: u64, gy: u64, gz: u64, threads: u64) needs { Mtl } fails { Trouble } {
+    let p = g.pipe(name)?
+    let o = match g.open {
+        .Some(o) => o
+        .None => {
+            let pool = Mtl.pool_push()
+            let cb = Mtl.command_buffer(g.queue)
+            // Kernels may overlap; `sync` marks where they must not.
+            let o = Open { cb, enc: Mtl.compute_encoder(cb, 1), pool }
+            g.open = .Some(o)
+            o
+        }
+    }
+    Mtl.set_pipeline(o.enc, p)
+    for i in 0..bufs.len() { Mtl.set_buffer(o.enc, bufs[i].obj, bufs[i].at, i) }
+    Mtl.set_args(o.enc, a, ARGS_BYTES, ARGS_SLOT)
+    Mtl.dispatch(o.enc, Size { w: gx, h: gy, d: gz }, Size { w: threads, h: 1, d: 1 })
+    if g.timed {
+        let more = g.finish()?
+        g.spent.insert(name.clone(), (g.spent.lookup(name) ?? 0.0) + more)
+    }
+}
+
+/// Everything after this waits for everything before it.
+pub fn Gpu.sync(g: Gpu) needs { Mtl } {
+    if g.open is .Some(o) { Mtl.barrier(o.enc, 1) }
+}
+
+/// Drops the work written down so far.
+pub fn Gpu.forget(mut g: Gpu) needs { Mtl } {
+    let .Some(o) = g.open else { return }
+    g.open = .None
+    Mtl.end_encoding(o.enc)
+    Mtl.pool_pop(o.pool)
+}
+
+/// Sends the written work to the GPU, waits for it and returns the GPU's seconds.
+pub fn Gpu.finish(mut g: Gpu) -> f64 needs { Mtl } fails { Trouble } {
+    let .Some(o) = g.open else { return 0.0 }
+    g.open = .None
+    Mtl.end_encoding(o.enc)
+    Mtl.commit(o.cb)
+    Mtl.wait(o.cb)
+    let spent = Mtl.gpu_end(o.cb) - Mtl.gpu_start(o.cb)
+    let bad: Option<str> = match Mtl.error_of(o.cb) {
+        .Some(e) => .Some(Mtl.utf8(Mtl.describe(e)).to_str() ?? "unknown Metal error")
+        .None => .None
+    }
+    Mtl.pool_pop(o.pool)
+    if bad is .Some(why) { fail Trouble { why: why.clone() } }
+    spent
+}
+
+/// `s` in Unicode's composed form (NFC), which tokenizers expect.
+pub fn compose(s: str) -> str needs { Mtl } {
+    let pool = Mtl.pool_push()
+    defer Mtl.pool_pop(pool)
+    let o = ns(s) catch { Trouble { .. } => return s.clone() }
+    Mtl.utf8(Mtl.composed(o)).to_str() ?? s.clone()
+}

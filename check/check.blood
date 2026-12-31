@@ -1,0 +1,231 @@
+/// Compares every stage with numbers that `mflux_dump.py` saved from mflux. Not part of `bloodflux` itself.
+namespace bloodflux.check
+
+fn clock() -> f64 { std.perf.now_ns().to_f64() / 1.0e9 }
+
+fn say(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("$s\n")? }
+
+fn floats(b: [u8]) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(b.len() / 4)
+    for i in 0..b.len() / 4 {
+        let n = b[4 * i].to_u32() | (b[4 * i + 1].to_u32() << 8) | (b[4 * i + 2].to_u32() << 16) | (b[4 * i + 3].to_u32() << 24)
+        out.push(std.f32.from_bits(n))
+    }
+    out
+}
+
+/// Size of the difference, relative to the size of what mflux had.
+fn gap(ours: [f32], theirs: [f32]) -> f64 {
+    let (d, s) = (0.0f64, 0.0f64)
+    for i in 0..theirs.len() {
+        let (a, b) = (ours[i].to_f64(), theirs[i].to_f64())
+        d += (a - b) * (a - b)
+        s += b * b
+    }
+    std.f64.sqrt(d / s)
+}
+
+fn compare(g: bloodflux.Gpu, what: str, ours: bloodflux.Buf, skip: u64, dir: str, file: str) needs { bloodflux.Mtl, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let want = floats(std.sys.Fs.read("$dir/$file.bin")?)
+    let got = floats(g.read(ours, (skip + want.len()) * 4))
+    say("$what: ${gap(got[skip..], want)}")?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, bloodflux.Mtl, bloodflux.Disk, std.tasks.PoolTasks } {
+        let why = try {
+            run()?
+            return 0
+        } catch {
+            bloodflux.Trouble { why } => why
+            std.sys.IoError { path, .. } => "cannot read $path"
+            std.json.Bad { .. } => "bad JSON"
+        }
+        std.sys.Stdio.eprintln(why)
+    }
+    1
+}
+
+fn halves(b: [u8]) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(b.len() / 2)
+    for i in 0..b.len() / 2 { out.push(std.f16.from_bits(b[2 * i].to_u16() | (b[2 * i + 1].to_u16() << 8)).to_f32()) }
+    out
+}
+
+/// `xs` with its `k` channels moved in front of its pixels.
+fn channels_first(xs: [f32], k: u64) -> Vec<f32> {
+    let n = xs.len() / k
+    let out: Vec<f32> = Vec.with_capacity(xs.len())
+    for c in 0..k { for i in 0..n { out.push(xs[i * k + c]) } }
+    out
+}
+
+fn picture(g: bloodflux.Gpu, what: str, ours: bloodflux.Buf, k: u64, first: bool, dir: str, file: str) needs { bloodflux.Mtl, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let want = floats(std.sys.Fs.read("$dir/$file.bin")?)
+    let got = halves(g.read(ours, want.len() * 2))
+    say("$what: ${if first { gap(channels_first(got, k), want) } else { gap(got, want) }}")?
+}
+
+fn show_times(mut g: bloodflux.Gpu) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    for e in g.spent.entries() { if e.1 > 0.0005 { say("    ${e.0}: ${e.1}")? } }
+    g.spent = Map.new()
+}
+
+fn run() needs { std.sys.Host, bloodflux.Mtl, bloodflux.Disk, std.tasks.Tasks } fails { std.sys.IoError, std.json.Bad, bloodflux.Trouble } {
+    let args = std.os.args()
+    if args.len() != 3 { fail bloodflux.Trouble { why: "usage: check MODEL DUMP PARTS, where PARTS has net, text or pic in it; for Z-Image also z" } }
+    let (model, dir, what) = (args[0].clone(), args[1].clone(), args[2].clone())
+    let t0 = clock()
+    let g = bloodflux.Gpu.open(bloodflux.KERNELS)?
+    say("kernels ${clock() - t0} s")?
+    if what.contains("z") { z(mut g, model, dir, what)?; return }
+    if what.contains("net") { drawing(mut g, model, dir)? }
+    if what.contains("text") { reading(mut g, model, dir)? }
+    if what.contains("pic") { decoding(mut g, model, dir)? }
+}
+
+/// Whether prompts are split as mflux splits them.
+fn tokens(t: bloodflux.Tokenizer, dir: str, model: bloodflux.Model) needs { bloodflux.Mtl, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad } {
+    let cases = std.sys.Fs.read("$dir/tokens.json")?
+    let all = std.json.Cursor.new(cases)
+    while all.next_elem()? is .Some(c) {
+        let text = c.field("text")?.as_str()?
+        let want: Vec<u32> = []
+        let ids = c.field("ids")?
+        while ids.next_elem()? is .Some(i) { want.push(i.as_u64()?.to_u32()) }
+        let (got, real) = t.prompt(bloodflux.compose(text), model)
+        got.truncate(real)
+        if got != want { say("  WRONG: $text\n   got $got\n  want $want")? }
+    }
+}
+
+fn reading(mut g: bloodflux.Gpu, model: str, dir: str) needs { std.sys.Host, bloodflux.Mtl, bloodflux.Disk, std.tasks.Tasks } fails { std.sys.IoError, std.json.Bad, bloodflux.Trouble } {
+    let t0 = clock()
+    let t = bloodflux.Tokenizer.open("$model/tokenizer")?
+    say("tokenizer ${clock() - t0} s")?
+    tokens(t, dir, .Klein)?
+    let ws = bloodflux.Weights.new()
+    let t1 = clock()
+    for i in 1..3 { ws.add("$model/text_encoder/model-0000$i-of-00002.safetensors")? }
+    let r = bloodflux.Reader.open(g, mut ws, 27)?
+    let _ = ws.close(mut g)?
+    say("text weights ${clock() - t1} s")?
+    let (ids, real) = t.prompt("A red fox sitting in a snowy forest at sunrise, holding a wooden sign that says HELLO BLOOD", .Klein)
+    for _ in 0..3 {
+        let from = clock()
+        r.read(mut g, ids, real, 512, 27)?
+        let spent = g.finish()?
+        say("read: ${clock() - from} s, GPU $spent s")?
+    }
+    compare(g, "text ($real pieces)", r.out, 0, dir, "pe")?
+    g.timed = true
+    r.read(mut g, ids, real, 512, 27)?
+    g.timed = false
+    show_times(mut g)?
+}
+
+fn decoding(mut g: bloodflux.Gpu, model: str, dir: str) needs { std.sys.Host, bloodflux.Mtl, bloodflux.Disk, std.tasks.Tasks } fails { std.sys.IoError, bloodflux.Trouble } {
+    let t1 = clock()
+    let ws = bloodflux.Weights.new()
+    ws.add("$model/vae/diffusion_pytorch_model.safetensors")?
+    let d = bloodflux.Decoder.open(mut g, mut ws, .Klein)?
+    let _ = ws.close(mut g)?
+    say("decoder weights ${clock() - t1} s")?
+    let e = bloodflux.Easel.open(g, 32, 32)?
+    let lat = g.bytes(std.sys.Fs.read("$dir/512.lat.bin")?)?
+    d.begin(mut g, e, lat)?
+    let _ = g.finish()?
+    picture(g, "first", e.x, 512, false, dir, "v.cin")?
+    d.middle(mut g, e)?
+    let _ = g.finish()?
+    picture(g, "middle", e.x, 512, true, dir, "v.mid")?
+    for i in 0..4 {
+        d.level(mut g, e, i)?
+        let _ = g.finish()?
+        picture(g, "level $i", e.x, [512u64, 512, 256, 128][i], true, dir, "v.up$i")?
+    }
+    d.end(mut g, e)?
+    let _ = g.finish()?
+    picture(g, "picture", e.y, 3, true, dir, "512.img")?
+    for size in [32u64, 64] {
+        let px = size * 16
+        let e = bloodflux.Easel.open(g, size, size)?
+        let lat = g.bytes(std.sys.Fs.read("$dir/$px.lat.bin")?)?
+        for _ in 0..3 {
+            let from = clock()
+            d.run(mut g, e, lat)?
+            let spent = g.finish()?
+            say("$px decode: ${clock() - from} s, GPU $spent s")?
+        }
+        picture(g, "$px picture", e.y, 3, true, dir, "$px.img")?
+        g.timed = true
+        d.run(mut g, e, lat)?
+        g.timed = false
+        show_times(mut g)?
+        let png = image.png_encode(image.Image { w: px.to_u32(), h: px.to_u32(), pixels: g.read(e.pixels, px * px * 4) }) ?? []
+        std.sys.Fs.write("$dir/ours$px.png", png)?
+        e.close(g)
+    }
+}
+
+fn drawing(mut g: bloodflux.Gpu, model: str, dir: str) needs { std.sys.Host, bloodflux.Mtl, bloodflux.Disk, std.tasks.Tasks } fails { std.sys.IoError, bloodflux.Trouble } {
+    let t1 = clock()
+    let ws = bloodflux.Weights.new()
+    ws.add("$model/transformer/diffusion_pytorch_model.safetensors")?
+    let net = bloodflux.Transformer.open(mut g, mut ws)?
+    let _ = ws.close(mut g)?
+    say("weights ${clock() - t1} s")?
+    let pe = g.bytes(std.sys.Fs.read("$dir/pe.bin")?)?
+
+    let c = bloodflux.Transformer.canvas(g, 32, 32)?
+    g.run("noise", [c.latents], .{ m: 1024 * 128, k: 128, w: 32, h: 32, seed_low: 7 }, 2048, 1, 1, 32)?
+    let _ = g.finish()?
+    compare(g, "noise", c.latents, 0, dir, "512.noise")?
+    for n in [1024u64, 4096] { say("levels: ${bloodflux.noise_levels(4, n)}")? }
+    net.read_text(mut g, c, pe)?
+    let noise = g.bytes(std.sys.Fs.read("$dir/512.noise.bin")?)?
+    g.run("copy", [noise, c.latents], .{}, 1024 * 4, 1, 1, 32)?
+    g.sync()
+    net.begin(mut g, c, 1.0)?
+    let _ = g.finish()?
+    compare(g, "time", c.temb, 0, dir, "512.temb")?
+    for i in 0..5 {
+        net.double(mut g, c, i)?
+        let _ = g.finish()?
+        if i == 0 || i == 1 || i == 4 {
+            compare(g, "double $i text", c.x, 0, dir, "512.d$i.0")?
+            compare(g, "double $i picture", c.x, 512 * 3072, dir, "512.d$i.1")?
+        }
+    }
+    for i in 0..20 {
+        net.single(mut g, c, i)?
+        let _ = g.finish()?
+        if i == 0 || i == 1 || i == 10 || i == 19 { compare(g, "single $i", c.x, 0, dir, "512.s$i")? }
+    }
+    net.end(mut g, c)?
+    let _ = g.finish()?
+    compare(g, "flow", c.flow, 0, dir, "512.n0")?
+
+    for size in [32u64, 64] {
+        let c = bloodflux.Transformer.canvas(g, size, size)?
+        net.read_text(mut g, c, pe)?
+        let px = size * 16
+        let noise = g.bytes(std.sys.Fs.read("$dir/$px.noise.bin")?)?
+        g.run("copy", [noise, c.latents], .{}, size * size * 4, 1, 1, 32)?
+        g.sync()
+        let _ = g.finish()?
+        let sig = floats(std.sys.Fs.read("$dir/$px.sig.bin")?)
+        for i in 0..4 {
+            let from = clock()
+            net.step(mut g, c, sig[i], sig[i + 1])?
+            let spent = g.finish()?
+            say("$px step $i: ${clock() - from} s, GPU $spent s")?
+            compare(g, "  flow", c.flow, 0, dir, "$px.n$i")?
+        }
+        compare(g, "$px latents", c.latents, 0, dir, "$px.lat")?
+        g.timed = true
+        net.step(mut g, c, 1.0, 1.0)?
+        g.timed = false
+        show_times(mut g)?
+    }
+}

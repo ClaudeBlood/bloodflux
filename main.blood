@@ -1,0 +1,127 @@
+/// `bloodflux`: paints pictures from descriptions.
+namespace bloodflux
+
+/// Paints a picture from a description, on this Mac's GPU.
+@derive(cli.Command)
+struct Options {
+    /// What to paint; without it, one description per line is read from standard input
+    @cli.Command(positional: true)
+    prompt: Option<str>
+    /// Where to save the picture; with several, they get numbers
+    @cli.Command(short: "o", default: "picture.png")
+    out: Option<str>
+    /// Pixels across, a multiple of 16
+    @cli.Command(short: "W")
+    width: u64 = 1024
+    /// Pixels down, a multiple of 16
+    @cli.Command(short: "H")
+    height: u64 = 1024
+    /// The same number gives the same picture
+    @cli.Command(short: "s")
+    seed: u64 = 0
+    /// klein (FLUX.2 klein 4B, the fastest) or z-image (Z-Image Turbo)
+    @cli.Command(short: "m", value_name: "NAME", default: "klein")
+    model: Option<str>
+    /// Drawing steps; by default what the model is made for, 4 for klein and 8 for z-image
+    steps: Option<u64>
+    /// Get the model from Hugging Face first, if it is not on this Mac; without a prompt, only that
+    download: bool = false
+    /// Folder of the model; by default, where Hugging Face's tools keep it
+    @cli.Command(value_name: "DIR")
+    folder: Option<str>
+}
+
+/// `picture.png` -> `picture-3.png`.
+priv fn numbered(path: str, n: u64) -> str {
+    if path.ends_with(".png") { "${path[0..path.len() - 4]}-$n.png" } else { "$path-$n.png" }
+}
+
+priv fn seconds() -> f64 { std.perf.now_ns().to_f64() / 1.0e9 }
+
+/// `x` with two decimals.
+pub fn short(x: f64) -> str {
+    let n = std.f64.round(x * 100.0).to_u64()
+    let rest = n % 100
+    "${n / 100}.${if rest < 10 { "0" } else { "" }}$rest"
+}
+
+priv fn paint(mut p: Painter, prompt: str, seed: u64, steps: u64, path: str) needs { Mtl, std.sys.Fs, std.sys.Stdio } fails { Trouble, std.sys.IoError } {
+    let from = seconds()
+    let (picture, t) = p.paint(prompt, seed, steps)?
+    let done = seconds()
+    let png = image.png_encode(picture) catch { _ => fail Trouble { why: "the picture cannot be saved as PNG" } }
+    std.sys.Fs.write(path, png)?
+    std.sys.Stdio.eprintln("$path: ${short(done - from)} s (text ${short(t.read)}, drawing ${short(t.draw)}, decoding ${short(t.decode)}), saved in ${short(seconds() - done)} s")
+}
+
+/// Downloads `model` and says how far it is.
+priv fn get(model: Model, hub: str) needs { std.sys.Host, Unix, std.tasks.Tasks } fails { Trouble } {
+    let left = model.left(hub)
+    if left.files == 0 { return }
+    if left.bytes > 0 {
+        std.sys.Stdio.eprintln("${model.name()}: getting ${if left.begun { "the other " } else { "" }}${gigabytes(left.bytes)} from Hugging Face. Stop with Control-C; the same command goes on from there.")
+    }
+    let live = std.sys.Stdio.is_tty(2)
+    if live { std.sys.Stdio.eprintln("") }
+    // Each line goes over the last one: up, the words, and away with what is left of the old.
+    let _ = model.download(hub, hub_site(), Fetch.new()) { p, total => if live { std.sys.Stdio.eprintln("\u{1B}[A${p.words(total)}\u{1B}[K") } }?
+}
+
+/// Where `model` is: in the folder that was given, or where downloads are kept.
+priv fn place(o: Options, model: Model) -> Place needs { std.sys.Host, Unix, std.tasks.Tasks } fails { Trouble } {
+    if o.folder is .Some(folder) { return Place { folder: folder.clone(), text: model, text_folder: folder.clone() } }
+    let hub = hub_folder()
+    if o.download { get(model, hub)? }
+    if model.find(hub) is .Some(at) { return at }
+    let left = model.left(hub)
+    fail Trouble { why: "${model.name()} is not on this Mac; add --download to ${if left.bytes == 0 { "finish it" } else { "get it (${gigabytes(left.bytes)})" }}" }
+}
+
+priv fn work(o: Options) needs { std.sys.Host, Mtl, Disk, Unix, std.tasks.Tasks } fails { Trouble, std.sys.IoError } {
+    if o.width % 16 != 0 || o.height % 16 != 0 || o.width == 0 || o.height == 0 { fail Trouble { why: "width and height must be multiples of 16" } }
+    let word = o.model.clone() ?? "klein"
+    let model = Model.Klein
+    let known = false
+    for m in MODELS { if m.word() == word { model = m; known = true } }
+    if !known { fail Trouble { why: "there is no model $word; use klein or z-image" } }
+    let steps = o.steps ?? model.steps()
+    if steps == 0 { fail Trouble { why: "at least one step is needed" } }
+    if o.download && o.folder is .Some(_) { fail Trouble { why: "--download puts models where Hugging Face's tools do; leave out --folder" } }
+    let out = o.out.clone() ?? "picture.png"
+    let at = place(o, model)?
+    if o.download && o.prompt is .None { std.sys.Stdio.eprintln("${model.name()} is ready"); return }
+    let from = seconds()
+    let p = Painter.open(model, at, o.width, o.height)?
+    std.sys.Stdio.eprintln("model loaded in ${short(seconds() - from)} s")
+    if o.prompt is .Some(prompt) { paint(mut p, prompt, o.seed, steps, out)?; return }
+    let (left, n) = (std.bytes.Bytes.new(), 0u64)
+    loop {
+        let more = std.sys.Stdio.read_in(mut left)?
+        // The last line may lack its line break.
+        if more == 0 && !left.is_empty() { left.push_byte('\n') }
+        while std.bytes.find_byte_opt(left, '\n') is .Some(end) {
+            let line = left.to_str_range(0, end) ?? ""
+            left.consume(end + 1)
+            if line.trim().is_empty() { continue }
+            n += 1
+            paint(mut p, line.trim(), o.seed, steps, numbered(out, n))?
+        }
+        if more == 0 { break }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, Mtl, Disk, Unix, std.tasks.PoolTasks } {
+        cli.run_as<Options>("bloodflux", "0.1.0") { o =>
+            let why = try {
+                work(o)?
+                return 0
+            } catch {
+                Trouble { why } => why
+                std.sys.IoError { path, .. } => "cannot use the file $path"
+            }
+            std.sys.Stdio.eprintln("bloodflux: $why")
+            1
+        }
+    }
+}

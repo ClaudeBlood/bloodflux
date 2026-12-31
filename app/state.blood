@@ -1,0 +1,279 @@
+/// What the window knows, and how it changes.
+namespace bloodflux.app
+
+/// A finished picture of this session.
+pub struct Piece {
+    order: Order
+    w: u64
+    h: u64
+    pixels: Vec<u8>
+    thumb: ui.ImageId
+    thumb_w: u64
+    thumb_h: u64
+    seconds: f64
+    /// Where it was last saved.
+    saved: Option<str> = .None
+}
+
+/// The painting now under way.
+@derive(Copy)
+pub struct Busy { id: u64, model: bloodflux.Model, w: u64, h: u64, steps: u64, done: u64 = 0, reading: bool = true, stopping: bool = false }
+
+/// The download now under way.
+pub struct Fetching { model: bloodflux.Model, share: f32 = 0.0, words: str = "Starting…", stopping: bool = false }
+
+/// One picture on the canvas; new ones fade in over the old.
+@derive(Copy)
+pub struct Layer { key: u64, image: ui.ImageId }
+
+/// Things only the main loop can do, between two turns of the window.
+pub enum Wish {
+    Send { order: Order }
+    Load { model: bloodflux.Model }
+    Call { off: u64 }
+    /// Start a download, and stop it.
+    Get { model: bloodflux.Model }
+    Halt
+    Hang { ix: u64 }
+    /// Takes everything off the canvas.
+    Clear
+    Write { text: str }
+    Save
+    Copy
+    Reveal
+    Listen
+}
+
+pub enum Msg {
+    /// Back to an empty prompt and a blank canvas. The settings and the pictures in the strip stay.
+    New
+    Paint
+    Stop
+    Save
+    Copy
+    Reveal
+    Reuse
+    Show { ix: u64 }
+    /// To an older (1) or newer (-1) picture.
+    Move { by: i64 }
+    PickModel { model: bloodflux.Model }
+    /// Download the picked model, and stop that for now.
+    Get
+    Halt
+    PickShape { shape: Shape }
+    PickScale { scale: Scale }
+    Steps { by: i64 }
+    Seed { change: ui.FieldChange }
+    Hold
+    Try { ix: u64 }
+    Knocked
+    /// The cursor is in the prompt.
+    Writing
+}
+
+pub const MOST_STEPS: u64 = 12
+
+/// Prompts to start with, each with the shape that suits it.
+pub const IDEAS: [(str, Shape); 3] = [
+    ("Lighthouse in a storm, oil painting with thick brush strokes", .Portrait)
+    ("Macro photo of a jumping spider wearing a tiny raindrop as a hat", .Square)
+    ("Night train on a stone viaduct under two moons, gouache", .Landscape)
+]
+
+pub struct State {
+    pipe: i32
+    dark: bool = false
+    /// The prompt as it stands in the text view.
+    typed: str = ""
+    model: bloodflux.Model = .Klein
+    /// What to download before each of `bloodflux.MODELS` can paint; nothing if it is on this Mac.
+    left: [bloodflux.Rest; 2] = [bloodflux.Rest {}, bloodflux.Rest {}]
+    fetch: Option<Fetching> = .None
+    shape: Shape = .Square
+    scale: Scale = .Medium
+    steps: u64 = 4
+    seed: ui.TextField = ui.TextField {}
+    /// Use the same seed again instead of a new one each time.
+    hold: bool = false
+    /// The model that is loaded.
+    ready: Option<bloodflux.Model> = .None
+    busy: Option<Busy> = .None
+    /// What is being painted.
+    painting: str = ""
+    trouble: Option<str> = .None
+    /// Oldest first.
+    pieces: Vec<Piece> = []
+    /// The finished picture on the wall; none while one is being painted, or before the first.
+    shown: Option<u64> = .None
+    /// The canvas was cleared with New, so what was still being painted then stays off it.
+    fresh: bool = false
+    layers: Vec<Layer> = []
+    wishes: Vec<Wish> = []
+    orders: u64 = 0
+    layer_key: u64 = 0
+    /// Shown for a moment after an action, such as "Copied".
+    said: Option<str> = .None
+}
+
+/// A seed that is easy to read and type again.
+pub fn roll() -> u64 {
+    let x = std.perf.now_ns().wrapping_mul(0x9E3779B97F4A7C15)
+    let y = (x ^ (x >> 30)).wrapping_mul(0xBF58476D1CE4E5B9)
+    (y ^ (y >> 31)) % 1_000_000
+}
+
+/// The seed in the box.
+pub fn State.seed_number(s: State) -> u64 { std.num.parse_u64(s.seed.value) ?? 0 }
+
+/// Whether `model` is on this Mac.
+pub fn State.has(s: State, model: bloodflux.Model) -> bool { s.left[place(model)].files == 0 }
+
+pub fn State.can_paint(s: State) -> bool { s.busy is .None && s.has(s.model) && !s.typed.trim().is_empty() }
+
+/// Whether there is anything New would clear.
+pub fn State.can_clear(s: State) -> bool {
+    !s.typed.is_empty() || !s.seed.value.is_empty() || s.shown is .Some(_) || (s.busy is .Some(_) && !s.fresh)
+}
+
+priv fn digits(s: str) -> str {
+    let out = ""
+    for i in 0..s.len() { if out.len() < 18 && s.byte(i) >= '0' && s.byte(i) <= '9' { out.push(s[i..i + 1]) } }
+    out
+}
+
+priv fn begin(mut s: State) {
+    if !s.can_paint() { return }
+    if !s.hold || s.seed.value.is_empty() { s.seed.set("${roll()}") }
+    s.orders += 1
+    let order = Order { id: s.orders, model: s.model, prompt: s.typed.trim(), shape: s.shape, scale: s.scale, seed: s.seed_number(), steps: s.steps }
+    let (w, h) = size_of(s.shape, s.scale)
+    s.busy = .Some(Busy { id: order.id, model: order.model, w, h, steps: order.steps })
+    s.painting = order.prompt.clone()
+    s.trouble = .None
+    s.said = .None
+    s.shown = .None
+    s.fresh = false
+    s.wishes.push(.Send { order })
+}
+
+/// Calls off the painting under way, if there is one.
+priv fn stop(mut s: State) {
+    if s.busy is .Some(b) {
+        s.busy = .Some(Busy { stopping: true, ..b })
+        s.wishes.push(.Call { off: b.id })
+    }
+}
+
+priv fn start_over(mut s: State) {
+    if !s.can_clear() { return }
+    stop(mut s)
+    s.fresh = true
+    s.shown = .None
+    s.typed = ""
+    s.seed.set("")
+    s.hold = false
+    s.trouble = .None
+    s.said = .None
+    s.wishes.push(.Clear)
+    s.wishes.push(.Write { text: "" })
+}
+
+/// Switches to `model` and the number of steps it is made for.
+priv fn pick(mut s: State, model: bloodflux.Model) {
+    if s.model == model { return }
+    s.model = model
+    s.steps = model.steps()
+    if s.busy is .None { s.trouble = .None }
+    if s.has(model) { s.wishes.push(.Load { model }) }
+}
+
+pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    match move msg {
+        .New => start_over(mut s)
+        .Paint => begin(mut s)
+        .Stop => stop(mut s)
+        .Save => { if s.shown is .Some(_) { s.wishes.push(.Save) } }
+        .Copy => { if s.shown is .Some(_) { s.wishes.push(.Copy) } }
+        .Reveal => s.wishes.push(.Reveal)
+        .Reuse => {
+            if s.shown is .Some(ix) {
+                let o = s.pieces[ix].order.clone()
+                pick(mut s, o.model)
+                s.shape = o.shape
+                s.scale = o.scale
+                s.steps = o.steps
+                s.seed.set("${o.seed}")
+                s.hold = true
+                s.wishes.push(.Write { text: o.prompt })
+            }
+        }
+        .Show { ix } => { if ix < s.pieces.len() && s.shown != .Some(ix) { s.wishes.push(.Hang { ix }) } }
+        .Move { by } => {
+            let n = s.pieces.len()
+            if n > 0 {
+                let at = match s.shown { .Some(ix) => ix, .None => n }
+                if by > 0 && at > 0 { s.wishes.push(.Hang { ix: at - 1 }) }
+                if by < 0 && at + 1 < n { s.wishes.push(.Hang { ix: at + 1 }) }
+            }
+        }
+        .PickModel { model } => pick(mut s, model)
+        .Get => {
+            if s.fetch is .None && !s.has(s.model) {
+                s.trouble = .None
+                s.fetch = .Some(Fetching { model: s.model })
+                s.wishes.push(.Get { model: s.model })
+            }
+        }
+        .Halt => {
+            if s.fetch is .Some(f) {
+                s.fetch = .Some(Fetching { model: f.model, share: f.share, words: f.words.clone(), stopping: true })
+                s.wishes.push(.Halt)
+            }
+        }
+        .PickShape { shape } => s.shape = shape
+        .PickScale { scale } => s.scale = scale
+        .Steps { by } => {
+            let n = s.steps.to_i64() + by
+            s.steps = std.num.clamp(n, 1, MOST_STEPS.to_i64()).to_u64()
+        }
+        .Seed { change } => {
+            let _ = s.seed.apply_change(change)
+            let clean = digits(s.seed.value)
+            if clean != s.seed.value { s.seed.set(clean) }
+            // Whoever types a seed wants it used, and an empty box means any.
+            if !(change.operation is .Select) { s.hold = !s.seed.value.is_empty() }
+        }
+        .Hold => {
+            s.hold = !s.hold
+            if s.hold && s.seed.value.is_empty() { s.seed.set("${roll()}") }
+        }
+        .Try { ix } => {
+            s.shape = IDEAS[ix].1
+            s.typed = IDEAS[ix].0.clone()
+            s.wishes.push(.Write { text: s.typed.clone() })
+            begin(mut s)
+        }
+        .Knocked => s.wishes.push(.Listen)
+        // Otherwise the seed box would go on showing its own.
+        .Writing => cmds.focus(ui.Id.none())
+    }
+}
+
+/// `A red fox, in snow!` -> `a-red-fox-in-snow`: a file name from the first words of a prompt.
+pub fn file_name(prompt: str) -> str {
+    let out = ""
+    let words = 0u64
+    let gap = false
+    for c in prompt.chars() {
+        let letter = c > 127 || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+        if !letter { gap = !out.is_empty(); continue }
+        if gap {
+            words += 1
+            if words == 6 { break }
+            out.push("-")
+            gap = false
+        }
+        std.text.push_char(mut out, std.text.Char(if c >= 'A' && c <= 'Z' { c + 32 } else { c }))
+    }
+    if out.is_empty() { "picture" } else { out }
+}

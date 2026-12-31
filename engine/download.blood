@@ -1,0 +1,179 @@
+/// Gets a model from Hugging Face.
+namespace bloodflux
+
+/// Files that come at the same time.
+const AT_ONCE: u64 = 4
+/// Bytes read at a time.
+const READ_PIECE: u64 = 1 << 20
+/// Tries in a row that may bring nothing: before anything has come, and after, when it is worth waiting
+/// some minutes for a connection to come back.
+const FIRST_TRIES: i64 = 4
+const MORE_TRIES: i64 = 20
+/// Seconds between two tries, at most.
+const LONGEST_PAUSE: i64 = 30
+/// Bytes that stay free on the disk.
+const SPARE: u64 = 1_000_000_000
+
+/// A download as others see it: how far it is, and a way to stop it.
+pub struct Fetch { total: std.sync.Atomic<u64>, got: std.sync.Atomic<u64>, stop: std.sync.Atomic<bool> }
+
+pub fn Fetch.new() -> Fetch { Fetch { total: std.sync.Atomic.new(0u64), got: std.sync.Atomic.new(0u64), stop: std.sync.Atomic.new(false) } }
+
+fn Fetch.stopped(f: Fetch) -> bool { f.stop.load(.Acquire) }
+
+/// Gets the rest of a file. Goes on where an earlier try ended, and is patient once something has come.
+priv fn pull(url: str, to: str, bytes: u64, f: Fetch) needs { std.sys.Fs, std.sys.Clock, Unix } fails { Trouble, std.sys.IoError } {
+    let buffer: Vec<u8> = Vec.filled(READ_PIECE, 0)
+    let (tries, most) = (0i64, FIRST_TRIES)
+    while !f.stopped() {
+        let had = size_at(to) ?? 0
+        if had == bytes { return }
+        if had > bytes {
+            std.sys.Fs.remove(to)?
+            let _ = f.got.fetch_sub(bytes, .Relaxed)
+            continue
+        }
+        let file = std.sys.Fs.open(to, .Append)?
+        defer std.sys.Fs.close_quiet(move file)
+        // `--disable`, which must come first, keeps the settings in ~/.curlrc out of it.
+        let c = Curl.start([
+            "curl", "--disable", "--fail", "--location", "--silent", "--show-error"
+            "--connect-timeout", "20", "--speed-limit", "1000", "--speed-time", "30"
+            "--continue-at", "$had", "--", url.clone()
+        ])?
+        let here = had
+        let trouble: Option<std.sys.IoError> = .None
+        while here < bytes && !f.stopped() {
+            let .Some(n) = c.next(mut buffer, std.num.min(READ_PIECE, bytes - here)) else { continue }
+            if n == 0 { break }
+            let wrote = try std.sys.Fs.write_all(file, buffer[0..n])
+            if wrote is .Err(e) { trouble = .Some(e.clone()); break }
+            here += n
+            let _ = f.got.fetch_add(n, .Relaxed)
+        }
+        let why = c.stop()
+        if trouble is .Some(e) { fail e }
+        if here == bytes || f.stopped() { return }
+        if here > had { tries = 0; most = MORE_TRIES } else { tries += 1 }
+        if tries == most { fail Trouble { why: "the download does not get through: ${why.trim()}" } }
+        // Sleeps in small pieces, so that a stop is noticed.
+        for _ in 0..std.num.min(1 + tries, LONGEST_PAUSE) * 5 { if !f.stopped() { std.sys.Clock.sleep(std.time.millis(200)) } }
+    }
+}
+
+/// Gets one file and puts it in its place.
+priv fn File.fetch(file: File, m: Model, hub: str, site: str, f: Fetch) needs { std.sys.Fs, std.sys.Clock, Unix } fails { Trouble, std.sys.IoError } {
+    let home = m.home(hub)
+    let blob = "$home/blobs/${file.id}"
+    if size_at(blob) != .Some(file.bytes) {
+        let part = file.part("$home/blobs")
+        pull("$site/${m.repo()}/resolve/${m.version()}/${file.path}", part, file.bytes, f)?
+        if f.stopped() { return }
+        if !is_whole(part, file.bytes, file.id, f)? {
+            if f.stopped() { return }
+            std.sys.Fs.remove(part)?
+            fail Trouble { why: "${file.path} arrived damaged; try again" }
+        }
+        std.sys.Fs.rename(part, blob)?
+    }
+    let link = "$home/snapshots/${m.version()}/${file.path}"
+    std.sys.Fs.make_dir_all(std.path.parent(link) catch { NotFound {} => home.clone() })?
+    if (try std.sys.Fs.lstat(link)).is_ok() { std.sys.Fs.remove(link)? }
+    std.sys.Fs.symlink("../../../blobs/${file.id}", link)?
+}
+
+/// Downloads what `m` lacks, and tells `see` once a second how far it is. Returns whether it is all
+/// there now: it is not after a stop, and then the next call goes on from there.
+pub fn Model.download(m: Model, hub: str, site: str, f: Fetch, see: (Pace, u64) -> ()) -> bool needs { std.sys.Fs, std.sys.Clock, Unix, std.tasks.Tasks } fails { Trouble } {
+    let over = std.sync.Atomic.new(false)
+    scope {
+        let work = fork {
+            defer over.store(true, .Release)
+            m.gather(hub, site, f) catch {
+                Trouble { why } => fail Trouble { why: why.clone() }
+                std.sys.IoError { path, .. } => fail Trouble { why: "cannot use the file $path" }
+            }
+        }
+        let pace: Option<Pace> = .None
+        let turns: u64 = 0
+        while !over.load(.Acquire) {
+            std.sys.Clock.sleep(std.time.millis(100))
+            turns += 1
+            let total = f.total.load(.Acquire)
+            if total == 0 || turns % 10 != 0 { continue }
+            let got = f.got.load(.Acquire)
+            let p = pace ?? Pace.new(got)
+            p.see(got, std.perf.now_ns())
+            see(p, total)
+            pace = .Some(p)
+        }
+        work.join()?
+    }
+}
+
+/// The download itself.
+priv fn Model.gather(m: Model, hub: str, site: str, f: Fetch) -> bool needs { std.sys.Fs, std.sys.Clock, Unix, std.tasks.Tasks } fails { Trouble, std.sys.IoError } {
+    let files = m.missing(hub)
+    if files.is_empty() { return true }
+    let home = m.home(hub)
+    let (total, got) = (0u64, 0u64)
+    for file in files { total += file.bytes; got += file.begun("$home/blobs") }
+    f.got.store(got, .Release)
+    f.total.store(total, .Release)
+    std.sys.Fs.make_dir_all("$home/blobs")?
+    let .Some(lock) = std.sys.Fs.try_lock_path("$home/blobs/bloodflux.lock")? else { fail Trouble { why: "${m.name()} is already being downloaded by another BloodFlux" } }
+    defer lock.release()
+    let free = room(home)
+    if free < total - got + SPARE { fail Trouble { why: "${m.name()} needs ${gigabytes(total - got)} more, and only ${gigabytes(free)} of the disk is free" } }
+    let troubles = std.sync.Channel.new<str>(0)
+    std.tasks.for_n_unordered(files.len(), AT_ONCE) { i =>
+        let why = try {
+            files[i].fetch(m, hub, site, f)?
+            return
+        } catch {
+            Trouble { why } => why.clone()
+            std.sys.IoError { path, .. } => "cannot use the file $path"
+        }
+        let _ = troubles.try_send(why)
+        // One file that does not come makes the others useless.
+        f.stop.store(true, .Release)
+    }
+    let first = troubles.try_recv()
+    std.sync.Channel.release(move troubles)
+    if first is .Ok(why) { fail Trouble { why: why.clone() } }
+    if f.stopped() { return false }
+    // Other tools look here for the version to use. If there is one, it stays.
+    std.sys.Fs.make_dir_all("$home/refs")?
+    if size_at("$home/refs/main") is .None { std.sys.write_text("$home/refs/main", m.version())? }
+    true
+}
+
+/// How far a download is, and how fast it has been lately.
+@derive(Copy)
+pub struct Pace { got: u64, at: u64, rate: f64 = 0.0 }
+
+pub fn Pace.new(got: u64) -> Pace { Pace { got, at: std.perf.now_ns() } }
+
+/// Takes in that `got` bytes are here at `now`, in nanoseconds.
+pub fn Pace.see(mut p: Pace, got: u64, now: u64) {
+    if now <= p.at || got < p.got { p.got = got; p.at = now; return }
+    let took = (now - p.at).to_f64() / 1.0e9
+    let rate = (got - p.got).to_f64() / took
+    // Older seconds count less and less.
+    let keep = if p.rate == 0.0 { 0.0 } else { std.f64.exp(0.0 - took / 4.0) }
+    p.rate = p.rate * keep + rate * (1.0 - keep)
+    p.got = got
+    p.at = now
+}
+
+/// `3.2 of 16.0 GB, 84 MB/s, 3 min left`
+pub fn Pace.words(p: Pace, total: u64) -> str {
+    if p.got >= total { return "Checking the files…" }
+    let have = gigabytes(p.got)
+    let out = "${have[0..have.len() - 3]} of ${gigabytes(total)}"
+    if p.rate < 1.0e5 { return out }
+    let left = (total - p.got).to_f64() / p.rate
+    let mb = std.f64.round(p.rate / 1.0e6).to_u64()
+    let time = if left < 60.0 { "under 1 min" } else if left < 5400.0 { "${std.f64.round(left / 60.0).to_u64()} min" } else { "${std.f64.round(left / 3600.0).to_u64()} h" }
+    "$out, ${if mb == 0 { "under 1" } else { "$mb" }} MB/s, $time left"
+}

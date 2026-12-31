@@ -1,0 +1,133 @@
+/// The same comparison for Z-Image Turbo, with the numbers of `mflux_dump_z.py`.
+namespace bloodflux.check
+
+/// Tokens of 2 by 2 pixels with 16 channels -> channel by channel, row by row, as mflux has them.
+fn untangled(xs: [f32], w: u64, h: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(w * h * 64)
+    for c in 0..16 { for y in 0..2 * h { for x in 0..2 * w { out.push(xs[(y / 2 * w + x / 2) * 64 + (y % 2 * 2 + x % 2) * 16 + c]) } } }
+    out
+}
+
+/// The way back.
+fn tangled(xs: [f32], w: u64, h: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled(w * h * 64, 0.0f32)
+    let at = 0u64
+    for c in 0..16 { for y in 0..2 * h { for x in 0..2 * w {
+        out[(y / 2 * w + x / 2) * 64 + (y % 2 * 2 + x % 2) * 16 + c] = xs[at]
+        at += 1
+    } } }
+    out
+}
+
+/// Compares latents or a flow; mflux's flow is `sign` times ours.
+fn latents(g: bloodflux.Gpu, what: str, ours: bloodflux.Buf, w: u64, h: u64, dir: str, file: str) needs { bloodflux.Mtl, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    say("$what: ${gap(untangled(g.read_floats(ours, w * h * 64), w, h), floats(std.sys.Fs.read("$dir/$file.bin")?))}")?
+}
+
+const Z_PROMPT: str = "A red fox sitting in a snowy forest at sunrise, holding a wooden sign that says HELLO BLOOD"
+
+fn z(mut g: bloodflux.Gpu, model: str, dir: str, what: str) needs { std.sys.Host, bloodflux.Mtl, bloodflux.Disk, std.tasks.Tasks } fails { std.sys.IoError, std.json.Bad, bloodflux.Trouble } {
+    if what.contains("text") { z_reading(mut g, model, dir)? }
+    if what.contains("net") { z_drawing(mut g, model, dir)? }
+    if what.contains("pic") { z_decoding(mut g, model, dir)? }
+}
+
+fn z_reading(mut g: bloodflux.Gpu, model: str, dir: str) needs { std.sys.Host, bloodflux.Mtl, bloodflux.Disk, std.tasks.Tasks } fails { std.sys.IoError, std.json.Bad, bloodflux.Trouble } {
+    let t = bloodflux.Tokenizer.open("$model/tokenizer")?
+    tokens(t, dir, .ZImage)?
+    let ws = bloodflux.Weights.new()
+    let t1 = clock()
+    for i in 1..4 { ws.add("$model/text_encoder/model-0000$i-of-00003.safetensors")? }
+    let r = bloodflux.Reader.open(g, mut ws, 35)?
+    let _ = ws.close(mut g)?
+    say("text weights ${clock() - t1} s")?
+    let (ids, real) = t.prompt(Z_PROMPT, .ZImage)
+    for _ in 0..3 {
+        r.read(mut g, ids, real, 64, 35)?
+        say("read: GPU ${g.finish()?} s")?
+    }
+    compare(g, "text ($real pieces)", r.x, 0, dir, "pe")?
+}
+
+fn z_noise(mut g: bloodflux.Gpu, c: bloodflux.Canvas) needs { bloodflux.Mtl } fails { bloodflux.Trouble } {
+    g.run("noise_z", [c.latents], .{ m: (c.w * c.h * 64).to_u32(), w: c.w.to_u32(), h: c.h.to_u32(), seed_low: 7 }, c.w * c.h, 1, 1, 32)?
+    g.sync()
+}
+
+fn z_drawing(mut g: bloodflux.Gpu, model: str, dir: str) needs { std.sys.Host, bloodflux.Mtl, bloodflux.Disk, std.tasks.Tasks } fails { std.sys.IoError, bloodflux.Trouble } {
+    let t1 = clock()
+    let ws = bloodflux.Weights.new()
+    for i in 1..4 { ws.add("$model/transformer/diffusion_pytorch_model-0000$i-of-00003.safetensors")? }
+    let net = bloodflux.ZTransformer.open(mut g, mut ws)?
+    let _ = ws.close(mut g)?
+    say("weights ${clock() - t1} s")?
+    let pe = g.bytes(std.sys.Fs.read("$dir/pe.bin")?)?
+    say("levels ${bloodflux.even_levels(8)}")?
+
+    for (name, w, h) in [("512", 32u64, 32u64), ("odd", 31, 25)] {
+        let c = bloodflux.ZTransformer.canvas(g, w, h)?
+        z_noise(mut g, c)?
+        net.read_text(mut g, mut c, pe, 29)?
+        let _ = g.finish()?
+        latents(g, "$name noise", c.latents, w, h, dir, "$name.noise")?
+        compare(g, "$name text", c.text, 0, dir, "$name.c1")?
+        net.begin(mut g, c, 1.0)?
+        let _ = g.finish()?
+        compare(g, "$name time", c.temb, 0, dir, "$name.temb")?
+        net.alone(mut g, c)?
+        let _ = g.finish()?
+        compare(g, "$name picture blocks", c.x, 0, dir, "$name.r1")?
+        let at = 0u64
+        for i in [0u64, 1, 15, 29] {
+            net.together(mut g, c, at, i + 1)?
+            let _ = g.finish()?
+            compare(g, "$name block $i", c.x, 0, dir, "$name.l$i")?
+            at = i + 1
+        }
+        net.end(mut g, c)?
+        let _ = g.finish()?
+        latents(g, "$name flow", c.flow, w, h, dir, "$name.n0")?
+        c.close(g)
+    }
+
+    let levels = bloodflux.even_levels(8)
+    for size in [32u64, 64] {
+        let px = size * 16
+        let c = bloodflux.ZTransformer.canvas(g, size, size)?
+        z_noise(mut g, c)?
+        net.read_text(mut g, mut c, pe, 29)?
+        let _ = g.finish()?
+        for i in 0..8 {
+            net.step(mut g, c, levels[i], levels[i + 1])?
+            say("$px step $i: GPU ${g.finish()?} s")?
+            latents(g, "  flow", c.flow, size, size, dir, "$px.n$i")?
+        }
+        latents(g, "$px latents", c.latents, size, size, dir, "$px.lat")?
+        g.timed = true
+        net.step(mut g, c, 1.0, 1.0)?
+        g.timed = false
+        show_times(mut g)?
+        c.close(g)
+    }
+}
+
+fn z_decoding(mut g: bloodflux.Gpu, model: str, dir: str) needs { std.sys.Host, bloodflux.Mtl, bloodflux.Disk, std.tasks.Tasks } fails { std.sys.IoError, bloodflux.Trouble } {
+    let ws = bloodflux.Weights.new()
+    ws.add("$model/vae/diffusion_pytorch_model.safetensors")?
+    let d = bloodflux.Decoder.open(mut g, mut ws, .ZImage)?
+    let _ = ws.close(mut g)?
+    for size in [32u64, 64] {
+        let px = size * 16
+        let e = bloodflux.Easel.open(g, size, size)?
+        let lat = g.floats(tangled(floats(std.sys.Fs.read("$dir/$px.lat.bin")?), size, size))?
+        d.begin(mut g, e, lat)?
+        let _ = g.finish()?
+        if size == 32 { picture(g, "first", e.x, 512, true, dir, "v.cin")? }
+        d.run(mut g, e, lat)?
+        say("$px decode: GPU ${g.finish()?} s")?
+        picture(g, "$px picture", e.y, 3, true, dir, "$px.img")?
+        let png = image.png_encode(image.Image { w: px.to_u32(), h: px.to_u32(), pixels: g.read(e.pixels, px * px * 4) }) ?? []
+        std.sys.Fs.write("$dir/ours$px.png", png)?
+        e.close(g)
+    }
+}

@@ -1,0 +1,47 @@
+/// What can be asked for: shapes, sizes, and everything else that decides what a picture looks like.
+namespace bloodflux.app
+
+/// The shapes to choose from.
+@derive(Copy, Eq)
+pub enum Shape { Square, Landscape, Portrait, Wide, Tall }
+
+pub const SHAPES: [Shape; 5] = [.Square, .Landscape, .Portrait, .Wide, .Tall]
+
+/// Width to height.
+pub fn Shape.ratio(s: Shape) -> (u64, u64) {
+    match s { .Square => (1, 1), .Landscape => (4, 3), .Portrait => (3, 4), .Wide => (16, 9), .Tall => (9, 16) }
+}
+
+pub fn Shape.name(s: Shape) -> str {
+    match s { .Square => "Square", .Landscape => "Landscape", .Portrait => "Portrait", .Wide => "Wide", .Tall => "Tall" }
+}
+
+/// How big, whatever the shape.
+@derive(Copy, Eq)
+pub enum Scale { Small, Medium, Large, Huge }
+
+pub const SCALES: [Scale; 4] = [.Small, .Medium, .Large, .Huge]
+
+pub fn Scale.name(s: Scale) -> str { match s { .Small => "Small", .Medium => "Medium", .Large => "Large", .Huge => "Huge" } }
+
+/// Side of a square picture.
+pub fn Scale.side(s: Scale) -> u64 { match s { .Small => 512, .Medium => 1024, .Large => 1536, .Huge => 2048 } }
+
+/// Pixels across and down: about as many as the square of that scale has, both multiples of 16.
+pub fn size_of(shape: Shape, scale: Scale) -> (u64, u64) {
+    let (a, b) = shape.ratio()
+    let stretch = std.f64.sqrt(a.to_f64() / b.to_f64())
+    let side = scale.side().to_f64() / 16.0
+    (std.f64.round(side * stretch).to_u64() * 16, std.f64.round(side / stretch).to_u64() * 16)
+}
+
+/// Everything that decides what a picture looks like.
+pub struct Order {
+    id: u64
+    model: bloodflux.Model
+    prompt: str
+    shape: Shape
+    scale: Scale
+    seed: u64
+    steps: u64
+}

@@ -1,0 +1,163 @@
+/// Model files in the safetensors format, read straight into GPU memory by many threads.
+namespace bloodflux
+
+/// One tensor: which file it is in, where it starts there, its bytes, and whether its numbers have
+/// 32 bits instead of 16.
+@derive(Copy)
+priv struct Tensor { file: i32, at: u64, bytes: u64, wide: bool }
+
+/// Bytes still to read: from `at` in `file` to the address `to`.
+@derive(Copy)
+priv struct Piece { file: i32, at: u64, to: u64, bytes: u64 }
+
+/// What to read, and memory for tensors that are only needed for a moment. Nothing is read
+/// until `flush`.
+pub struct Weights {
+    files: Vec<i32>
+    tensors: Map<str, Tensor>
+    pieces: Vec<Piece>
+    stage: Option<Buf>
+    used: u64
+    /// Memory handed out to keep.
+    kept: Vec<Buf>
+}
+
+const STAGE: u64 = 512 << 20
+const PIECE: u64 = 8 << 20
+const READERS: u64 = 12
+
+pub fn Weights.new() -> Weights { Weights { files: [], tensors: Map.new(), pieces: [], stage: .None, used: 0, kept: [] } }
+
+/// Adds the tensors of the file at `path`.
+pub fn Weights.add(mut w: Weights, path: str) needs { Mtl, std.sys.Fs } fails { Trouble } {
+    w.list(path) catch {
+        Trouble { why } => fail Trouble { why: why.clone() }
+        std.sys.IoError { .. } => fail Trouble { why: "cannot read $path" }
+        std.json.Bad { .. } => fail Trouble { why: "$path is damaged" }
+    }
+}
+
+priv fn Weights.list(mut w: Weights, path: str) needs { Mtl, std.sys.Fs } fails { Trouble, std.sys.IoError, std.json.Bad } {
+    let how = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move how)
+    // The file may be a link, so its size comes from what was opened.
+    let size = std.sys.Fs.stat_fd(how)?.len
+    let file = provide { std.mem.Arena } {
+        let c = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => fail Trouble { why: "bad path $path" } }
+        Mtl.open_file(c, 0) catch { std.os.Errno { .. } => fail Trouble { why: "cannot open $path" } }
+    }
+    w.files.push(file)
+    let head = std.sys.Fs.read_exact_at(how, 0, 8)?
+    let n: u64 = 0
+    for i in 0..8 { n |= head[i].to_u64() << (8 * i) }
+    if n > size { fail Trouble { why: "$path is not a safetensors file" } }
+    let text = std.sys.Fs.read_exact_at(how, 8, n)?
+    let fields = std.json.Cursor.new(text)
+    while fields.next_field()? is .Some(f) {
+        let name = f.key_str()?
+        if name == "__metadata__" { continue }
+        let place = f.value.field("data_offsets")?
+        let (from, to) = (place.index(0)?.as_u64()?, place.index(1)?.as_u64()?)
+        if to < from || to > size || 8 + n + to > size { fail Trouble { why: "$path is cut short" } }
+        w.tensors.insert(name, Tensor { file, at: 8 + n + from, bytes: to - from, wide: f.value.field("dtype")?.as_str()? == "F32" })
+    }
+}
+
+/// Plans to read the tensor called `name` to `to`, once its size has been checked.
+priv fn Weights.plan(mut w: Weights, name: str, elements: u64, to: u64) fails { Trouble } {
+    let .Some(t) = w.tensors.get_view(name) else { fail Trouble { why: "the model has no tensor $name" } }
+    let each: u64 = if t.wide { 4 } else { 2 }
+    if t.bytes != elements * each { fail Trouble { why: "$name has ${t.bytes / each} numbers instead of $elements" } }
+    let (file, at, bytes) = (t.file, t.at, t.bytes)
+    let done: u64 = 0
+    while done < bytes {
+        let n = std.num.min(PIECE, bytes - done)
+        w.pieces.push(Piece { file, at: at + done, to: to + done, bytes: n })
+        done += n
+    }
+}
+
+/// Whether the tensor called `name` has 32-bit numbers.
+pub fn Weights.is_wide(w: Weights, name: str) -> bool { if w.tensors.get_view(name) is .Some(t) { t.wide } else { false } }
+
+/// Fresh GPU memory that stays with the model.
+pub fn Weights.room(mut w: Weights, g: Gpu, bytes: u64) -> Buf needs { Mtl } fails { Trouble } {
+    let b = g.alloc(bytes)?
+    w.kept.push(b)
+    b
+}
+
+/// The 16-bit tensor called `name`, to keep. It is there after the next `flush`.
+pub fn Weights.keep(mut w: Weights, g: Gpu, name: str, elements: u64) -> Buf needs { Mtl } fails { Trouble } {
+    if w.is_wide(name) { fail Trouble { why: "$name has 32-bit numbers" } }
+    let b = w.room(g, elements * 2)?
+    w.plan(name, elements, Mtl.address(b.obj))?
+    b
+}
+
+/// The same for a tensor of either size; the numbers kept have 16 bits.
+pub fn Weights.keep_short(mut w: Weights, mut g: Gpu, name: str, elements: u64) -> Buf needs { Mtl, Disk, std.tasks.Tasks } fails { Trouble } {
+    if !w.is_wide(name) { return w.keep(g, name, elements)? }
+    let from = w.lend(mut g, name, elements)?
+    let b = w.room(g, up(elements, 32) * 64)?
+    g.run("to_bfloat", [from, b], .{}, up(elements, 32), 1, 1, 32)?
+    b
+}
+
+/// The tensor called `name`, for GPU work written down before the next call of `lend`.
+pub fn Weights.lend(mut w: Weights, mut g: Gpu, name: str, elements: u64) -> Buf needs { Mtl, Disk, std.tasks.Tasks } fails { Trouble } {
+    let bytes = up(elements * if w.is_wide(name) { 4 } else { 2 }, 256) * 256
+    if bytes > STAGE { fail Trouble { why: "$name is too large" } }
+    if w.used + bytes > STAGE { w.flush(mut g)? }
+    let stage = match w.stage {
+        .Some(b) => b
+        .None => {
+            let b = g.alloc(STAGE)?
+            w.stage = .Some(b)
+            b
+        }
+    }
+    let at = w.used
+    w.plan(name, elements, Mtl.address(stage.obj) + at)?
+    w.used += bytes
+    stage.skip(at)
+}
+
+/// Reads everything planned, then does the GPU work written down so far.
+pub fn Weights.flush(mut w: Weights, mut g: Gpu) needs { Mtl, Disk, std.tasks.Tasks } fails { Trouble } {
+    let short = std.sync.Atomic.new(0u64)
+    let pieces = w.pieces.view_of()
+    std.tasks.for_n_unordered(pieces.len(), READERS) { i =>
+        let p = pieces[i]
+        let done: u64 = 0
+        while done < p.bytes {
+            let n = Disk.read_file(p.file, p.to + done, p.bytes - done, (p.at + done).to_i64())
+            if n <= 0 {
+                let _ = short.fetch_add(1, .Relaxed)
+                return
+            }
+            done += n.to_u64()
+        }
+    }
+    if short.load(.Relaxed) > 0 { fail Trouble { why: "a model file cannot be read" } }
+    w.pieces.clear()
+    w.used = 0
+    let _ = g.finish()?
+}
+
+/// Reads what is left, and closes the files. Returns the memory the model takes, to free one day.
+pub fn Weights.close(mut w: Weights, mut g: Gpu) -> Vec<Buf> needs { Mtl, Disk, std.tasks.Tasks } fails { Trouble } {
+    w.flush(mut g)?
+    let kept = std.mem.take(mut w.kept)
+    w.drop(mut g)
+    kept
+}
+
+/// Closes the files and gives back all memory, for when loading does not work out.
+pub fn Weights.drop(mut w: Weights, mut g: Gpu) needs { Mtl } {
+    g.forget()
+    for f in w.files { let _ = Mtl.close_file(f) }
+    if w.stage is .Some(b) { g.free(b) }
+    for b in w.kept { g.free(b) }
+    w = Weights.new()
+}

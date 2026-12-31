@@ -1,0 +1,190 @@
+{
+  "fill-specializations": [
+    {
+      "value": {
+        "linear-gradient": [
+          "srgb:0.91765,0.27059,0.17255,1.00000",
+          "srgb:0.73725,0.14510,0.09804,1.00000"
+        ]
+      }
+    },
+    {
+      "appearance": "dark",
+      "value": {
+        "linear-gradient": [
+          "srgb:0.20000,0.03529,0.05098,1.00000",
+          "srgb:0.07059,0.01569,0.02353,1.00000"
+        ]
+      }
+    }
+  ],
+  "groups": [
+    {
+      "layers": [
+        {
+          "fill-specializations": [
+            {
+              "value": {
+                "linear-gradient": [
+                  "srgb:0.24314,0.02745,0.05098,1.00000",
+                  "srgb:0.11765,0.01569,0.03137,1.00000"
+                ]
+              }
+            },
+            {
+              "appearance": "dark",
+              "value": {
+                "linear-gradient": [
+                  "srgb:0.45490,0.06667,0.10196,1.00000",
+                  "srgb:0.33725,0.04314,0.07451,1.00000"
+                ]
+              }
+            },
+            {
+              "appearance": "tinted",
+              "value": {
+                "linear-gradient": [
+                  "srgb:0.54118,0.54118,0.54118,1.00000",
+                  "srgb:0.43922,0.43922,0.43922,1.00000"
+                ]
+              }
+            }
+          ],
+          "glass": true,
+          "image-name": "front-hill.svg",
+          "name": "front hill"
+        }
+      ],
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0.6
+      },
+      "specular": false,
+      "translucency": {
+        "enabled": false,
+        "value": 0.5
+      }
+    },
+    {
+      "layers": [
+        {
+          "fill-specializations": [
+            {
+              "value": {
+                "linear-gradient": [
+                  "srgb:0.57647,0.07843,0.10196,1.00000",
+                  "srgb:0.43137,0.04706,0.07451,1.00000"
+                ]
+              }
+            },
+            {
+              "appearance": "dark",
+              "value": {
+                "linear-gradient": [
+                  "srgb:0.70196,0.13725,0.10588,1.00000",
+                  "srgb:0.55686,0.09020,0.08235,1.00000"
+                ]
+              }
+            },
+            {
+              "appearance": "tinted",
+              "value": {
+                "linear-gradient": [
+                  "srgb:0.70588,0.70588,0.70588,1.00000",
+                  "srgb:0.60392,0.60392,0.60392,1.00000"
+                ]
+              }
+            }
+          ],
+          "glass": true,
+          "image-name": "back-hill.svg",
+          "name": "back hill"
+        }
+      ],
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0.6
+      },
+      "specular": false,
+      "translucency": {
+        "enabled": false,
+        "value": 0.5
+      }
+    },
+    {
+      "layers": [
+        {
+          "fill-specializations": [
+            {
+              "value": {
+                "solid": "srgb:0.93333,0.29020,0.18039,1.00000"
+              }
+            },
+            {
+              "appearance": "dark",
+              "value": {
+                "solid": "srgb:1.00000,0.94510,0.87451,1.00000"
+              }
+            },
+            {
+              "appearance": "tinted",
+              "value": {
+                "solid": "srgb:0.35294,0.35294,0.35294,1.00000"
+              }
+            }
+          ],
+          "glass": true,
+          "image-name": "sun.svg",
+          "name": "sun"
+        },
+        {
+          "fill-specializations": [
+            {
+              "value": {
+                "linear-gradient": [
+                  "srgb:1.00000,0.98039,0.94510,1.00000",
+                  "srgb:0.98824,0.90196,0.81569,1.00000"
+                ]
+              }
+            },
+            {
+              "appearance": "dark",
+              "value": {
+                "linear-gradient": [
+                  "srgb:1.00000,0.41569,0.27059,1.00000",
+                  "srgb:0.86667,0.21961,0.13725,1.00000"
+                ]
+              }
+            },
+            {
+              "appearance": "tinted",
+              "value": {
+                "linear-gradient": [
+                  "srgb:1.00000,1.00000,1.00000,1.00000",
+                  "srgb:0.94118,0.94118,0.94118,1.00000"
+                ]
+              }
+            }
+          ],
+          "glass": true,
+          "image-name": "drop.svg",
+          "name": "drop"
+        }
+      ],
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0.6
+      },
+      "specular": true,
+      "translucency": {
+        "enabled": false,
+        "value": 0.5
+      }
+    }
+  ],
+  "supported-platforms": {
+    "squares": [
+      "macOS"
+    ]
+  }
+}

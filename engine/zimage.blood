@@ -1,0 +1,264 @@
+/// Z-Image Turbo's drawing model: 34 blocks alike, with 8-bit weights and inputs. Two of them only
+/// look at the picture, two only at the text, and 30 at both.
+namespace bloodflux
+
+const Z_DIM: u64 = 3840
+const Z_MLP: u64 = 10240
+const Z_BLOCKS: u64 = 30
+/// Blocks for the picture alone, and for the text alone.
+const Z_ALONE: u64 = 2
+/// Numbers per picture token: 2 by 2 pixels of 16 channels.
+pub const Z_LATENT: u64 = 64
+/// Text and picture are both padded to a multiple of this.
+const Z_PAD: u64 = 32
+/// Four rows of shifts per block that knows the time, one for the last layer, one of ones and one of zeros.
+const Z_LAST: u64 = 4 * (Z_ALONE + Z_BLOCKS)
+const Z_BUILD: Build = Build { dim: Z_DIM, latent: Z_LATENT, wide: Z_MLP, result: 2 * Z_DIM, shifts: Z_LAST + 3 }
+
+// What the matrices make is too large for 16-bit floats, up to a million. All of it ends in a norm
+// that undoes any factor, so the last matrix of each half of a block makes it smaller.
+const Z_OUT: f32 = 0.015625
+const Z_GATE: f32 = 0.00390625
+
+@derive(Copy)
+struct Block {
+    /// Before and after attention, before and after the wide layer.
+    n: [Buf; 4]
+    qkv: Packed
+    nq: Buf
+    nk: Buf
+    out: Packed
+    up: Packed
+    down: Packed
+    /// What makes the shifts out of the time, and its bias. The text's blocks have none.
+    time: Option<(Buf, Buf)>
+}
+
+/// A full-precision layer with a bias.
+@derive(Copy)
+struct Linear { w: Buf, b: Buf }
+
+pub struct ZTransformer {
+    embed_image: Linear
+    text_norm: Buf
+    embed_text: Linear
+    image_pad: Buf
+    text_pad: Buf
+    time_in: Linear
+    time_out: Linear
+    mod_last: Linear
+    last: Linear
+    image_blocks: Vec<Block>
+    text_blocks: Vec<Block>
+    blocks: Vec<Block>
+}
+
+priv fn linear(mut g: Gpu, mut ws: Weights, name: str, n: u64, k: u64) -> Linear needs { Mtl, Disk, std.tasks.Tasks } fails { Trouble } {
+    Linear { w: ws.keep_short(mut g, "$name.weight", n * k)?, b: ws.keep_short(mut g, "$name.bias", n)? }
+}
+
+priv fn block(mut g: Gpu, mut ws: Weights, name: str, timed: bool) -> Block needs { Mtl, Disk, std.tasks.Tasks } fails { Trouble } {
+    let b = Block {
+        n: [
+            ws.keep_short(mut g, "$name.attention_norm1.weight", Z_DIM)?
+            ws.keep_short(mut g, "$name.attention_norm2.weight", Z_DIM)?
+            ws.keep_short(mut g, "$name.ffn_norm1.weight", Z_DIM)?
+            ws.keep_short(mut g, "$name.ffn_norm2.weight", Z_DIM)?
+        ]
+        qkv: packed(g, mut ws, 3 * Z_DIM, Z_DIM)?
+        nq: ws.keep_short(mut g, "$name.attention.norm_q.weight", 128)?
+        nk: ws.keep_short(mut g, "$name.attention.norm_k.weight", 128)?
+        out: packed(g, mut ws, Z_DIM, Z_DIM)?
+        up: packed(g, mut ws, 2 * Z_MLP, Z_DIM)?
+        down: packed(g, mut ws, Z_DIM, Z_MLP)?
+        time: if timed {
+            let l = linear(mut g, mut ws, "$name.adaLN_modulation.0", 4 * Z_DIM, 256)?
+            .Some((l.w, l.b))
+        } else { .None }
+    }
+    let qkv = ["to_q", "to_k", "to_v"]
+    for i in 0..3 { pack(mut g, mut ws, "$name.attention.${qkv[i]}", b.qkv, i * Z_DIM, Z_DIM, Z_DIM, 1.0)? }
+    pack(mut g, mut ws, "$name.attention.to_out.0", b.out, 0, Z_DIM, Z_DIM, Z_OUT)?
+    pack(mut g, mut ws, "$name.feed_forward.w1", b.up, 0, Z_MLP, Z_DIM, 1.0)?
+    pack(mut g, mut ws, "$name.feed_forward.w3", b.up, Z_MLP, Z_MLP, Z_DIM, Z_GATE)?
+    pack(mut g, mut ws, "$name.feed_forward.w2", b.down, 0, Z_DIM, Z_MLP, 1.0)?
+    b
+}
+
+pub fn ZTransformer.open(mut g: Gpu, mut ws: Weights) -> ZTransformer needs { Mtl, Disk, std.tasks.Tasks } fails { Trouble } {
+    let t = ZTransformer {
+        embed_image: linear(mut g, mut ws, "all_x_embedder.2-1", Z_DIM, Z_LATENT)?
+        text_norm: ws.keep_short(mut g, "cap_embedder.0.weight", WIDE)?
+        embed_text: linear(mut g, mut ws, "cap_embedder.1", Z_DIM, WIDE)?
+        image_pad: ws.keep_short(mut g, "x_pad_token", Z_DIM)?
+        text_pad: ws.keep_short(mut g, "cap_pad_token", Z_DIM)?
+        time_in: linear(mut g, mut ws, "t_embedder.mlp.0", 1024, 256)?
+        time_out: linear(mut g, mut ws, "t_embedder.mlp.2", 256, 1024)?
+        mod_last: linear(mut g, mut ws, "all_final_layer.2-1.adaLN_modulation.1", Z_DIM, 256)?
+        last: linear(mut g, mut ws, "all_final_layer.2-1.linear", Z_LATENT, Z_DIM)?
+        image_blocks: []
+        text_blocks: []
+        blocks: []
+    }
+    for i in 0..Z_ALONE { t.image_blocks.push(block(mut g, mut ws, "noise_refiner.$i", true)?) }
+    for i in 0..Z_ALONE { t.text_blocks.push(block(mut g, mut ws, "context_refiner.$i", false)?) }
+    for i in 0..Z_BLOCKS { t.blocks.push(block(mut g, mut ws, "layers.$i", true)?) }
+    t
+}
+
+/// Rows the picture takes, with its padding.
+priv fn Canvas.image_rows(c: Canvas) -> u64 { up(c.w * c.h, Z_PAD) * Z_PAD }
+
+/// Memory for pictures of `w` by `h` tokens.
+pub fn ZTransformer.canvas(g: Gpu, w: u64, h: u64) -> Canvas needs { Mtl } fails { Trouble } {
+    let c = Canvas.open(g, Z_BUILD, w, h, up(w * h, Z_PAD) * Z_PAD + TEXT)?
+    let shifts: Vec<f32> = Vec.filled((Z_LAST + 2) * Z_DIM, 1.0f32)
+    // The row after these stays zero.
+    g.fill(c.shifts, shifts)
+    c
+}
+
+/// Appends the cosines and sines of positions 0 to `n` on an axis with `pairs` speeds.
+priv fn turn_table(n: u64, pairs: u64) -> Vec<(f32, f32)> {
+    let out: Vec<(f32, f32)> = Vec.with_capacity(n * pairs)
+    for i in 0..n { for j in 0..pairs {
+        let a = i.to_f64() * std.f64.pow(256.0, -(j.to_f64()) / pairs.to_f64())
+        out.push((std.f64.cos(a).to_f32(), std.f64.sin(a).to_f32()))
+    } }
+    out
+}
+
+/// Where the tokens sit: the picture's behind the last of `text` words, in rows and columns.
+priv fn places(c: Canvas, text: u64) -> Vec<f32> {
+    let (words, lines) = (turn_table(text + 2, 16), turn_table(std.num.max(c.w, c.h), 24))
+    let out: Vec<f32> = Vec.with_capacity((c.image_rows() + text) * 128)
+    let turns: Vec<(f32, f32)> = Vec.filled(64, (1.0f32, 0.0f32))
+    for i in 0..c.image_rows() + text {
+        let (word, y, x) = if i < c.w * c.h { (text + 1, i / c.w, i % c.w) } else if i < c.image_rows() { (0u64, 0u64, 0u64) } else { (i - c.image_rows() + 1, 0u64, 0u64) }
+        for j in 0..16 { turns[j] = words[word * 16 + j] }
+        for j in 0..24 { turns[16 + j] = lines[y * 24 + j] }
+        for j in 0..24 { turns[40 + j] = lines[x * 24 + j] }
+        for j in 0..32 {
+            let (a, b) = (turns[2 * j], turns[2 * j + 1])
+            out.push(a.0)
+            out.push(b.0)
+            out.push(a.1)
+            out.push(b.1)
+        }
+    }
+    out
+}
+
+/// Runs blocks one after the other over the rows of `p`. The shifts of the first are at row `shift`;
+/// without a place there, they do nothing.
+pub fn run_blocks(mut g: Gpu, c: Canvas, blocks: [Block], p: Part, shift: Option<u64>) needs { Mtl } fails { Trouble } {
+    let (x, result, packed, scale) = (c.row(p.at), c.result.skip(p.at * Z_DIM * 2), c.packed.skip(p.at * Z_DIM), c.scale.skip(p.at * 4))
+    // Number `j` of block `i`: scale, gate, scale, gate.
+    let ones = c.shift(Z_LAST + 1)
+    for i in 0..blocks.len() {
+        let b = blocks[i]
+        let s: [Buf; 4] = [ones; 4]
+        if shift is .Some(at) { for j in 0..4 { s[j] = c.shift(at + 4 * i + j) } }
+        if i == 0 {
+            g.run("join_first", [x, result, b.n[0], ones, b.n[0], s[0], packed, scale], .{}, p.m, 1, 1, 32)?
+            g.sync()
+        }
+        layer(mut g, "mm8", c, p, b.qkv, 3 * Z_DIM, Z_DIM, 3 * Z_DIM, [c.qkv.skip(p.at * Z_DIM * 6)])?
+        g.sync()
+        heads(mut g, c, p, b.nq, b.nk)?
+        g.sync()
+        attend(mut g, c, p, Z_DIM)?
+        g.sync()
+        requant(mut g, c, p, Z_DIM)?
+        g.sync()
+        layer(mut g, "mm8", c, p, b.out, Z_DIM, Z_DIM, Z_DIM, [result])?
+        g.sync()
+        g.run("join", [x, result, b.n[1], s[1], b.n[2], s[2], packed, scale], .{}, p.m, 1, 1, 32)?
+        g.sync()
+        layer(mut g, "mm8_gate", c, p, b.up, Z_MLP, Z_DIM, Z_MLP, [c.mix.skip(p.at * Z_MLP * 2)])?
+        g.sync()
+        requant(mut g, c, p, Z_MLP)?
+        g.sync()
+        layer(mut g, "mm8", c, p, b.down, Z_DIM, Z_MLP, Z_DIM, [result])?
+        g.sync()
+        if i + 1 < blocks.len() {
+            let gain = match shift { .Some(at) => c.shift(at + 4 * i + 4), .None => ones }
+            g.run("join", [x, result, b.n[3], s[3], blocks[i + 1].n[0], gain, packed, scale], .{}, p.m, 1, 1, 32)?
+        } else {
+            g.run("join_last", [x, result, b.n[3], s[3], b.n[0], ones, packed, scale], .{}, p.m, 1, 1, 32)?
+        }
+        g.sync()
+    }
+}
+
+/// Takes in the text model's output: `real` rows of 2560 numbers. The GPU must be done with the last picture.
+pub fn ZTransformer.read_text(t: ZTransformer, mut g: Gpu, mut c: Canvas, text: Buf, real: u64) needs { Mtl } fails { Trouble } requires real > 0 && real <= TEXT {
+    let (at, words) = (c.image_rows(), up(real, Z_PAD) * Z_PAD)
+    c.rows = at + words
+    g.fill(c.spin, places(c, words))
+    g.run("rms", [text, t.text_norm, c.mix], Args { k: WIDE.to_u32(), x: 1.0e-5 }, real, 1, 1, 32)?
+    g.sync()
+    full(mut g, "mm_plus_bfloat", [c.mix, t.embed_text.w, t.embed_text.b, c.row(at)], real, Z_DIM, WIDE, 1.0)?
+    if words > real { g.run("fill_rows", [t.text_pad, c.row(at + real)], Args { k: Z_DIM.to_u32() }, words - real, 1, 1, 32)? }
+    g.sync()
+    run_blocks(mut g, c, t.text_blocks, Part { at, m: words }, .None)?
+    g.run("copy", [c.row(at), c.text], .{}, words * Z_DIM / 32, 1, 1, 32)?
+    g.sync()
+}
+
+/// Lays out the latents, and works out the shifts for noise level `sigma`.
+pub fn ZTransformer.begin(t: ZTransformer, mut g: Gpu, c: Canvas, sigma: f32) needs { Mtl } fails { Trouble } {
+    // This model's clock runs the other way.
+    c.set_time(g, (1.0 - sigma.to_f64()) * 1000.0)
+    let middle = c.temb.skip(1024)
+    let (tokens, rows) = (c.w * c.h, c.image_rows())
+    g.run("row_plus", [c.time, t.time_in.w, t.time_in.b, middle], Args { k: 256 }, 1024, 1, 1, 32)?
+    full(mut g, "mm_plus_float", [c.latents, t.embed_image.w, t.embed_image.b, c.x], tokens, Z_DIM, Z_LATENT, 1.0)?
+    if rows > tokens { g.run("fill_rows", [t.image_pad, c.row(tokens)], Args { k: Z_DIM.to_u32() }, rows - tokens, 1, 1, 32)? }
+    g.sync()
+    g.run("row_plus", [middle, t.time_out.w, t.time_out.b, c.temb], Args { k: 1024, h: 1 }, 256, 1, 1, 32)?
+    g.sync()
+    let quarters = Args { k: 256, n: (4 * Z_DIM).to_u32(), share: 4 }
+    let at = 0u64
+    for blocks in [t.image_blocks.view_of(), t.blocks.view_of()] {
+        for b in blocks {
+            if b.time is .Some((w, bias)) { g.run("row_plus", [c.temb, w, bias, c.shift(at)], quarters, 4 * Z_DIM, 1, 1, 32)? }
+            at += 4
+        }
+    }
+    g.run("row_plus", [c.temb, t.mod_last.w, t.mod_last.b, c.shift(Z_LAST)], Args { k: 256, h: 1 }, Z_DIM, 1, 1, 32)?
+    g.sync()
+}
+
+/// The two blocks that see only the picture; then the text joins it.
+pub fn ZTransformer.alone(t: ZTransformer, mut g: Gpu, c: Canvas) needs { Mtl } fails { Trouble } {
+    let rows = c.image_rows()
+    run_blocks(mut g, c, t.image_blocks, Part { at: 0, m: rows }, .Some(0))?
+    g.run("copy", [c.text, c.row(rows)], .{}, (c.rows - rows) * Z_DIM / 32, 1, 1, 32)?
+    g.sync()
+}
+
+/// Blocks `from` to `to` of the 30.
+pub fn ZTransformer.together(t: ZTransformer, mut g: Gpu, c: Canvas, from: u64, to: u64) needs { Mtl } fails { Trouble } {
+    run_blocks(mut g, c, t.blocks[from..to], Part { at: 0, m: c.rows }, .Some(4 * (Z_ALONE + from)))?
+}
+
+/// The last layer: which way each latent should move, into `c.flow`.
+pub fn ZTransformer.end(t: ZTransformer, mut g: Gpu, c: Canvas) needs { Mtl } fails { Trouble } {
+    let tokens = c.w * c.h
+    g.run("prep_float_z", [c.x, c.shift(Z_LAST + 2), c.shift(Z_LAST), c.mix], .{}, tokens, 1, 1, 32)?
+    g.sync()
+    // The model says how to get to the picture; the flow points to the noise.
+    full(mut g, "mm_plus_float", [c.mix, t.last.w, t.last.b, c.flow], tokens, Z_LATENT, Z_DIM, -1.0)?
+    g.sync()
+}
+
+/// One step from noise level `from` to `to`.
+pub fn ZTransformer.step(t: ZTransformer, mut g: Gpu, c: Canvas, from: f32, to: f32) needs { Mtl } fails { Trouble } {
+    t.begin(mut g, c, from)?
+    t.alone(mut g, c)?
+    t.together(mut g, c, 0, Z_BLOCKS)?
+    t.end(mut g, c)?
+    g.run("step", [c.latents, c.flow], Args { x: to - from }, up(c.w * c.h * Z_LATENT, 32), 1, 1, 32)?
+    g.sync()
+}

@@ -1,0 +1,193 @@
+/// The whole path from a prompt to a picture.
+namespace bloodflux
+
+/// A painter model in GPU memory.
+enum Net { Klein { net: Transformer }, ZImage { net: ZTransformer } }
+
+/// The parts that belong to one model, and all the memory its weights take.
+struct Kit { net: Net, decoder: Decoder, memory: Vec<Buf> }
+
+pub struct Painter {
+    gpu: Gpu
+    tokenizer: Tokenizer
+    /// Both models have the same one.
+    reader: Reader
+    model: Model
+    kit: Kit
+    canvas: Canvas
+    easel: Easel
+}
+
+/// Layers of the text model that `m` needs.
+priv fn Model.depth(m: Model) -> u64 { match m { .Klein => 27, .ZImage => 35 } }
+
+/// Adds the files called `name`, or numbered with that name, of which there are `n`.
+priv fn Weights.add_all(mut ws: Weights, name: str, n: u64) needs { Mtl, std.sys.Fs } fails { Trouble } {
+    if n == 1 { ws.add("$name.safetensors")?; return }
+    for i in 1..=n { ws.add("$name-0000$i-of-0000$n.safetensors")? }
+}
+
+priv fn Weights.add_text(mut ws: Weights, at: Place) needs { Mtl, std.sys.Fs } fails { Trouble } {
+    ws.add_all("${at.text_folder}/text_encoder/model", match at.text { .Klein => 2, .ZImage => 3 })?
+}
+
+pub fn Net.canvas(n: Net, g: Gpu, w: u64, h: u64) -> Canvas needs { Mtl } fails { Trouble } {
+    match n { .Klein { .. } => Transformer.canvas(g, w, h)?, .ZImage { .. } => ZTransformer.canvas(g, w, h)? }
+}
+
+pub fn Kit.open(mut g: Gpu, model: Model, folder: str) -> Kit needs { Mtl, Disk, std.sys.Fs, std.tasks.Tasks } fails { Trouble } {
+    let ws = Weights.new()
+    errdefer ws.drop(mut g)
+    ws.add_all("$folder/transformer/diffusion_pytorch_model", match model { .Klein => 1, .ZImage => 3 })?
+    ws.add("$folder/vae/diffusion_pytorch_model.safetensors")?
+    let net: Net = match model {
+        .Klein => .Klein { net: Transformer.open(mut g, mut ws)? }
+        .ZImage => .ZImage { net: ZTransformer.open(mut g, mut ws)? }
+    }
+    let decoder = Decoder.open(mut g, mut ws, model)?
+    Kit { net, decoder, memory: ws.close(mut g)? }
+}
+
+/// Gives back the memory; the GPU must be done with it.
+pub fn Kit.close(k: Kit, g: Gpu) needs { Mtl } { for b in k.memory { g.free(b) } }
+
+/// Loads `model`, which is `at` this place, for pictures of `w` by `h` pixels (multiples of 16).
+pub fn Painter.open(model: Model, at: Place, w: u64, h: u64) -> Painter needs { Mtl, Disk, std.sys.Fs, std.tasks.Tasks } fails { Trouble } requires w % 16 == 0 && h % 16 == 0 {
+    let g = Gpu.open(KERNELS)?
+    let kit = Kit.open(mut g, model, at.folder)?
+    errdefer kit.close(g)
+    let ws = Weights.new()
+    errdefer ws.drop(mut g)
+    ws.add_text(at)?
+    let reader = Reader.open(g, mut ws, model.depth())?
+    let _ = ws.close(mut g)?
+    Painter {
+        tokenizer: Tokenizer.open("${at.folder}/tokenizer")?
+        reader
+        model
+        canvas: kit.net.canvas(g, w / 16, h / 16)?
+        easel: Easel.open(g, w / 16, h / 16)?
+        kit
+        gpu: move g
+    }
+}
+
+/// Paints with `model` from now on. If that does not work out, the old one stays.
+pub fn Painter.change(mut p: Painter, model: Model, at: Place) needs { Mtl, Disk, std.sys.Fs, std.tasks.Tasks } fails { Trouble } {
+    if p.model == model { return }
+    let layers = p.reader.layers.len()
+    if layers < model.depth() {
+        p.read_deeper(at, model.depth()) catch { Trouble { why } => {
+            // Half-loaded layers would count as loaded the next time.
+            while p.reader.layers.len() > layers { let _ = p.reader.layers.pop() ?? break }
+            fail Trouble { why: why.clone() }
+        } }
+    }
+    let kit = Kit.open(mut p.gpu, model, at.folder)?
+    let canvas = kit.net.canvas(p.gpu, p.canvas.w, p.canvas.h) catch { Trouble { why } => {
+        kit.close(p.gpu)
+        fail Trouble { why: why.clone() }
+    } }
+    p.canvas.close(p.gpu)
+    p.kit.close(p.gpu)
+    p.canvas = canvas
+    p.kit = kit
+    p.model = model
+}
+
+/// Loads more layers of the text model, up to `layers` in all.
+priv fn Painter.read_deeper(mut p: Painter, at: Place, layers: u64) needs { Mtl, Disk, std.sys.Fs, std.tasks.Tasks } fails { Trouble } {
+    let ws = Weights.new()
+    errdefer ws.drop(mut p.gpu)
+    ws.add_text(at)?
+    p.reader.grow(p.gpu, mut ws, layers)?
+    let _ = ws.close(mut p.gpu)?
+}
+
+/// Seconds spent on each part of a picture.
+@derive(Copy, Show)
+pub struct Times { read: f64, draw: f64, decode: f64 }
+
+/// A picture being painted: which step comes next, and the seconds spent so far.
+pub struct Sketch { levels: Vec<f32>, next: u64 = 0, times: Times }
+
+pub fn Sketch.done(s: Sketch) -> bool { s.next + 1 >= s.levels.len() }
+
+/// Makes room for pictures of `w` by `h` pixels (multiples of 16) from now on.
+pub fn Painter.resize(mut p: Painter, w: u64, h: u64) needs { Mtl } fails { Trouble } requires w % 16 == 0 && h % 16 == 0 && w > 0 && h > 0 {
+    if p.canvas.w * 16 == w && p.canvas.h * 16 == h { return }
+    // The new ones first: if they do not fit, the old ones still work.
+    let canvas = p.kit.net.canvas(p.gpu, w / 16, h / 16)?
+    let easel = Easel.open(p.gpu, w / 16, h / 16) catch { Trouble { why } => {
+        canvas.close(p.gpu)
+        fail Trouble { why: why.clone() }
+    } }
+    p.canvas.close(p.gpu)
+    p.easel.close(p.gpu)
+    p.canvas = canvas
+    p.easel = easel
+}
+
+/// Reads `prompt` and lays down the noise that the picture comes out of. The same seed gives the
+/// same picture.
+pub fn Painter.start(mut p: Painter, prompt: str, seed: u64, steps: u64) -> Sketch needs { Mtl } fails { Trouble } requires steps > 0 {
+    let (ids, real) = p.tokenizer.prompt(compose(prompt), p.model)
+    let tokens = p.canvas.w * p.canvas.h
+    let start = Args { w: p.canvas.w.to_u32(), h: p.canvas.h.to_u32(), seed_high: (seed >> 32).to_u32(), seed_low: (seed & 0xFFFFFFFF).to_u32() }
+    match p.kit.net {
+        .Klein { net } => {
+            p.reader.read(mut p.gpu, ids, real, TEXT, p.model.depth())?
+            net.read_text(mut p.gpu, p.canvas, p.reader.out)?
+            p.gpu.run("noise", [p.canvas.latents], Args { m: (tokens * LATENT).to_u32(), k: LATENT.to_u32(), ..start }, up(tokens * LATENT / 2, 32), 1, 1, 32)?
+        }
+        .ZImage { net } => {
+            // The rows after the prompt are not used, so they are left out.
+            p.reader.read(mut p.gpu, ids, real, up(real, 64) * 64, p.model.depth())?
+            net.read_text(mut p.gpu, mut p.canvas, p.reader.x, real)?
+            p.gpu.run("noise_z", [p.canvas.latents], Args { m: (tokens * Z_LATENT).to_u32(), ..start }, up(tokens * Z_LATENT / 2, 32), 1, 1, 32)?
+        }
+    }
+    Sketch { levels: p.model.levels(steps, tokens), times: Times { read: p.gpu.finish()?, draw: 0.0, decode: 0.0 } }
+}
+
+/// Takes one more step away from the noise.
+pub fn Painter.step(mut p: Painter, mut s: Sketch) needs { Mtl } fails { Trouble } requires !s.done() {
+    let (from, to) = (s.levels[s.next], s.levels[s.next + 1])
+    match p.kit.net {
+        .Klein { net } => net.step(mut p.gpu, p.canvas, from, to)?
+        .ZImage { net } => net.step(mut p.gpu, p.canvas, from, to)?
+    }
+    s.times.draw += p.gpu.finish()?
+    s.next += 1
+}
+
+/// What the picture will roughly look like, going by the step just taken; an eighth of its size.
+pub fn Painter.glimpse(p: Painter, s: Sketch) -> image.Image needs { Mtl } {
+    let c = p.canvas
+    let n = c.w * c.h * c.build.latent
+    let (x, flow) = (p.gpu.read_floats(c.latents, n), p.gpu.read_floats(c.flow, n))
+    // Follow the last direction all the way to where no noise is left.
+    let left = if s.next == 0 { 0.0f32 } else { s.levels[s.next] }
+    for i in 0..n { x[i] -= left * flow[i] }
+    if p.kit.decoder.before is .Some(b) {
+        let (mean, spread) = (p.gpu.read_halves(b.mean, LATENT), p.gpu.read_halves(b.var, LATENT))
+        for i in 0..n { x[i] = x[i] * std.f32.sqrt(spread[i % LATENT] + 0.0001) + mean[i % LATENT] }
+    }
+    glimpse(x, c.w, c.h, p.model)
+}
+
+/// Turns the finished sketch into a picture.
+pub fn Painter.develop(mut p: Painter, mut s: Sketch) -> image.Image needs { Mtl } fails { Trouble } {
+    let (w, h) = (16 * p.canvas.w, 16 * p.canvas.h)
+    p.kit.decoder.run(mut p.gpu, p.easel, p.canvas.latents)?
+    s.times.decode += p.gpu.finish()?
+    image.Image { w: w.to_u32(), h: h.to_u32(), pixels: p.gpu.read(p.easel.pixels, w * h * 4) }
+}
+
+/// Paints `prompt` in one go.
+pub fn Painter.paint(mut p: Painter, prompt: str, seed: u64, steps: u64) -> (image.Image, Times) needs { Mtl } fails { Trouble } requires steps > 0 {
+    let s = p.start(prompt, seed, steps)?
+    while !s.done() { p.step(mut s)? }
+    let picture = p.develop(mut s)?
+    (picture, s.times)
+}

@@ -1,0 +1,117 @@
+/// The text model: Qwen3 4B in 16-bit floats, without its last layers, which neither painter uses.
+namespace bloodflux
+
+const WIDE: u64 = 2560
+const READ_MLP: u64 = 9728
+const READ_HEADS: u64 = 32
+/// Key and value heads; each serves four query heads.
+const READ_KEYS: u64 = 8
+const VOCAB: u64 = 151936
+
+@derive(Copy)
+struct ReadLayer { n1: Buf, q: Buf, k: Buf, v: Buf, nq: Buf, nk: Buf, out: Buf, n2: Buf, gate: Buf, up: Buf, down: Buf }
+
+pub struct Reader {
+    table: Buf
+    layers: Vec<ReadLayer>
+    spin: Buf
+    ids: Buf
+    x: Buf
+    a: Buf
+    qkv: Buf
+    q: Buf
+    k: Buf
+    v: Buf
+    mix: Buf
+    /// 512 rows of three layers side by side, for FLUX.2.
+    out: Buf
+}
+
+/// Loads more layers, up to `layers` in all.
+pub fn Reader.grow(mut r: Reader, g: Gpu, mut ws: Weights, layers: u64) needs { Mtl } fails { Trouble } {
+    for i in r.layers.len()..layers {
+        let at = "model.layers.$i"
+        r.layers.push(ReadLayer {
+            n1: ws.keep(g, "$at.input_layernorm.weight", WIDE)?
+            q: ws.keep(g, "$at.self_attn.q_proj.weight", WIDE * READ_HEADS * 128)?
+            k: ws.keep(g, "$at.self_attn.k_proj.weight", WIDE * READ_KEYS * 128)?
+            v: ws.keep(g, "$at.self_attn.v_proj.weight", WIDE * READ_KEYS * 128)?
+            nq: ws.keep(g, "$at.self_attn.q_norm.weight", 128)?
+            nk: ws.keep(g, "$at.self_attn.k_norm.weight", 128)?
+            out: ws.keep(g, "$at.self_attn.o_proj.weight", WIDE * READ_HEADS * 128)?
+            n2: ws.keep(g, "$at.post_attention_layernorm.weight", WIDE)?
+            gate: ws.keep(g, "$at.mlp.gate_proj.weight", WIDE * READ_MLP)?
+            up: ws.keep(g, "$at.mlp.up_proj.weight", WIDE * READ_MLP)?
+            down: ws.keep(g, "$at.mlp.down_proj.weight", WIDE * READ_MLP)?
+        })
+    }
+}
+
+/// The first `layers` layers.
+pub fn Reader.open(g: Gpu, mut ws: Weights, layers: u64) -> Reader needs { Mtl } fails { Trouble } {
+    // Per row, the cosines of 64 angles and then their sines.
+    let spin: Vec<f32> = Vec.with_capacity(TEXT * 128)
+    for i in 0..TEXT {
+        for j in 0..64 { spin.push(std.f64.cos(angle(i, j)).to_f32()) }
+        for j in 0..64 { spin.push(std.f64.sin(angle(i, j)).to_f32()) }
+    }
+    let r = Reader {
+        table: ws.keep(g, "model.embed_tokens.weight", WIDE * VOCAB)?
+        layers: []
+        spin: g.floats(spin)?
+        ids: ws.room(g, TEXT * 4)?
+        x: ws.room(g, TEXT * WIDE * 4)?
+        a: ws.room(g, TEXT * READ_MLP * 2)?
+        qkv: ws.room(g, TEXT * (READ_HEADS + 2 * READ_KEYS) * 256)?
+        q: ws.room(g, TEXT * READ_HEADS * 256)?
+        k: ws.room(g, TEXT * READ_KEYS * 256)?
+        v: ws.room(g, TEXT * READ_KEYS * 256)?
+        mix: ws.room(g, TEXT * READ_HEADS * 256)?
+        out: ws.room(g, TEXT * TEXT_DIM * 4)?
+    }
+    r.grow(g, mut ws, layers)?
+    r
+}
+
+priv fn angle(i: u64, j: u64) -> f64 { i.to_f64() * std.f64.pow(1.0e6, -(j.to_f64()) / 64.0) }
+
+/// Runs a full-precision layer over `m` rows, from `k` numbers to `n`.
+priv fn wide(mut g: Gpu, kernel: str, bufs: [Buf], m: u64, n: u64, k: u64, span: u64) needs { Mtl } fails { Trouble } {
+    g.run(kernel, bufs, Args { m: m.to_u32(), n: n.to_u32(), k: k.to_u32(), span: span.to_u32() }, up(n, 64), up(m, 64), 1, 128)?
+}
+
+/// Reads `m` of 512 pieces, of which the first `real` are the prompt, through the first `layers`
+/// layers. The result is in `r.x`, and what came out of layers 9, 18 and 27 in `r.out`.
+pub fn Reader.read(r: Reader, mut g: Gpu, ids: [u32], real: u64, m: u64, layers: u64) needs { Mtl } fails { Trouble } requires ids.len == TEXT && real <= m && m <= TEXT && layers <= r.layers.len() {
+    g.words(r.ids, ids)
+    let rows = Args { k: WIDE.to_u32(), x: 1.0e-6 }
+    g.run("embed", [r.ids, r.table, r.x], rows, m, 1, 1, 32)?
+    g.sync()
+    let span = (READ_HEADS + 2 * READ_KEYS) * 128
+    let heads = Args { heads: READ_HEADS.to_u32(), share: (READ_HEADS / READ_KEYS).to_u32(), span: TEXT.to_u32(), m: m.to_u32(), k: (READ_HEADS * 128).to_u32(), len: real.to_u32(), x: 1.0e-6 }
+    for i in 0..layers {
+        let l = r.layers[i]
+        g.run("rms", [r.x, l.n1, r.a], rows, m, 1, 1, 32)?
+        g.sync()
+        wide(mut g, "mm_bfloat_half", [r.a, l.q, r.qkv], m, READ_HEADS * 128, WIDE, span)?
+        wide(mut g, "mm_bfloat_half", [r.a, l.k, r.qkv.skip(READ_HEADS * 256)], m, READ_KEYS * 128, WIDE, span)?
+        wide(mut g, "mm_bfloat_half", [r.a, l.v, r.qkv.skip((READ_HEADS + READ_KEYS) * 256)], m, READ_KEYS * 128, WIDE, span)?
+        g.sync()
+        g.run("heads_text", [r.qkv, l.nq, l.nk, r.spin, r.q, r.k, r.v], heads, READ_HEADS, m, 1, 32)?
+        g.sync()
+        g.run("attention_text", [r.q, r.k, r.v, r.mix], heads, up(m, 64), READ_HEADS, 1, 128)?
+        g.sync()
+        wide(mut g, "mm_add_half", [r.mix, l.out, r.x], m, WIDE, READ_HEADS * 128, WIDE)?
+        g.sync()
+        g.run("rms", [r.x, l.n2, r.mix], rows, m, 1, 1, 32)?
+        g.sync()
+        wide(mut g, "mm_gate", [r.mix, l.gate, l.up, r.a], m, READ_MLP, WIDE, READ_MLP)?
+        g.sync()
+        wide(mut g, "mm_add_bfloat", [r.a, l.down, r.x], m, WIDE, READ_MLP, WIDE)?
+        g.sync()
+        if (i + 1) % 9 == 0 {
+            g.run("keep", [r.x, r.out], Args { h: (i / 9).to_u32(), ..rows }, m, 1, 1, 32)?
+            g.sync()
+        }
+    }
+}

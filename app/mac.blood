@@ -1,0 +1,260 @@
+/// The parts of macOS that Blood's UI does not cover: a real text view for the prompt, menus, and
+/// whether the system is dark. Called through the Objective-C runtime with no C shim.
+namespace bloodflux.app
+
+@derive(Copy)
+@repr(transparent) pub struct Id { priv raw: u64 }
+@derive(Copy, Eq)
+@repr(transparent) pub struct Sel { priv raw: u64 }
+/// `CGRect`.
+@derive(Copy)
+@repr(C) pub struct Frame { pub x: f64, pub y: f64, pub w: f64, pub h: f64 }
+@derive(Copy)
+@repr(C) pub struct Extent { pub w: f64, pub h: f64 }
+/// `NSRange`.
+@derive(Copy)
+@repr(C) pub struct Span { pub at: u64, pub len: u64 }
+/// Stands for the C type of a method that takes one object and returns nothing.
+@derive(Copy)
+@repr(C, nopad) pub struct Method { priv tag: u8 }
+
+pub shareable extern service Mac {
+    fn selector(name: std.ffi.CStr) -> Sel = "sel_registerName"
+    fn new_class(parent: Id, name: std.ffi.CStr, extra: u64) -> Option<Id> = "objc_allocateClassPair"
+    fn add_method(cls: Id, name: Sel, body: std.ffi.CFn<Method>, types: std.ffi.CStr) -> bool = "class_addMethod"
+    fn register_class(cls: Id) = "objc_registerClassPair"
+    fn pipe(@ptr mut ends: [i32]) -> i32 = "pipe"
+    fn read_fd(fd: i32, @ptr mut to: [u8], n: u64) -> i64 = "read"
+    fn write_fd(fd: i32, @ptr from: [u8], n: u64) -> i64 = "write"
+    /// Ends the process at once, whatever other threads are doing.
+    fn leave(code: i32) = "_exit"
+    @c_symbol("bloodflux_app_picked") fn picked() -> std.ffi.CFn<Method>
+    @c_symbol("bloodflux_app_typed") fn typed() -> std.ffi.CFn<Method>
+    @c_symbol("bloodflux_app_here") fn here() -> std.ffi.CFn<Method>
+    @c_symbol("bloodflux_app_command") fn command() -> std.ffi.CFn<Method>
+    @c_symbol("bloodflux_app_theme") fn theme() -> std.ffi.CFn<Method>
+
+    @objc_class("NSString") fn string_class() -> Id
+    @objc("stringWithUTF8String:") fn string(cls: Id, s: std.ffi.CStr) -> Id
+    @objc("UTF8String") fn utf8(s: Id) -> std.ffi.CStr
+    @objc_class("NSApplication") fn app_class() -> Id
+    @objc("sharedApplication") fn app(cls: Id) -> Id
+    @objc("windows") fn windows(app: Id) -> Id
+    @objc("firstObject") fn first(xs: Id) -> Option<Id>
+    @objc("lastObject") fn last(xs: Id) -> Option<Id>
+    @objc("subviews") fn subviews(v: Id) -> Id
+    @objc("setDelegate:") fn set_delegate(v: Id, to: Id)
+    @objc("contentView") fn content(w: Id) -> Id
+    @objc("bounds") fn bounds(v: Id) -> Frame
+    @objc("frame") fn frame(v: Id) -> Frame
+    @objc("addSubview:") fn add_view(v: Id, child: Id)
+    @objc("makeFirstResponder:") fn focus(w: Id, v: Id) -> bool
+    @objc_class("NSTextView") fn text_class() -> Id
+    @objc("scrollableTextView") fn scrolling_text(cls: Id) -> Id
+    @objc("documentView") fn document(v: Id) -> Id
+    @objc("setFrame:") fn set_frame(v: Id, move f: Frame)
+    @objc("setAutoresizingMask:") fn set_resizing(v: Id, mask: u64)
+    @objc("setDrawsBackground:") fn set_background(v: Id, on: bool)
+    @objc("setRichText:") fn set_rich(v: Id, on: bool)
+    @objc("setAllowsUndo:") fn set_undo(v: Id, on: bool)
+    @objc("setTextContainerInset:") fn set_inset(v: Id, move by: Extent)
+    @objc("string") fn text_of(v: Id) -> Id
+    @objc("length") fn length(s: Id) -> u64
+    @objc("breakUndoCoalescing") fn end_undo_group(v: Id)
+    @objc("shouldChangeTextInRange:replacementString:") fn may_change(v: Id, move at: Span, to: Id) -> bool
+    @objc("replaceCharactersInRange:withString:") fn replace(v: Id, move at: Span, to: Id)
+    @objc("didChangeText") fn changed(v: Id)
+    @objc("setFont:") fn set_font(v: Id, f: Id)
+    @objc_class("NSFont") fn font_class() -> Id
+    @objc("systemFontOfSize:") fn system_font(cls: Id, pt: f64) -> Id
+    @objc("setAutohidesScrollers:") fn hide_scroller(v: Id, on: bool)
+    @objc("setAccessibilityLabel:") fn set_label(v: Id, s: Id)
+    @objc("effectiveAppearance") fn appearance(app: Id) -> Id
+    @objc("name") fn name_of(o: Id) -> Id
+    @objc_class("NSNotificationCenter") fn center_class() -> Id
+    @objc_class("NSDistributedNotificationCenter") fn far_center_class() -> Id
+    @objc("defaultCenter") fn center(cls: Id) -> Id
+    @objc("addObserver:selector:name:object:") fn listen(c: Id, who: Id, what: Sel, name: Id, from: Option<Id>)
+
+    @objc_class("NSMenuItem") fn item_class() -> Id
+    @objc_class("NSMenu") fn menu_class() -> Id
+    @objc("new") fn make(cls: Id) -> Id
+    @objc("mainMenu") fn main_menu(app: Id) -> Option<Id>
+    @objc("setTitle:") fn set_title(o: Id, s: Id)
+    @objc("insertItem:atIndex:") fn insert_item(m: Id, item: Id, at: i64)
+    @objc("addItem:") fn add_item(m: Id, item: Id)
+    @objc("setAutoenablesItems:") fn set_auto_enable(m: Id, on: bool)
+    @objc("setEnabled:") fn set_enabled(item: Id, on: bool)
+    @objc("setState:") fn set_tick(item: Id, on: i64)
+    @objc("setSubmenu:") fn set_submenu(item: Id, m: Id)
+    @objc("setTag:") fn set_tag(o: Id, tag: i64)
+    @objc("tag") fn tag(o: Id) -> i64
+    @objc("setTarget:") fn set_target(item: Id, to: Id)
+    @objc("setAction:") fn set_action(item: Id, s: Sel)
+    @objc("setKeyEquivalent:") fn set_key(item: Id, s: Id)
+    @objc("setKeyEquivalentModifierMask:") fn set_mods(item: Id, mask: u64)
+}
+
+/// What a byte in the pipe says happened.
+@derive(Copy, Eq)
+pub enum Knock { News, Typed, Here, Leave, Theme, New, Paint, Stop, Save, Copy, Reuse, Older, Newer, Prompt, Klein, ZImage, Get }
+
+const KNOCKS: [Knock; 17] = [.News, .Typed, .Here, .Leave, .Theme, .New, .Paint, .Stop, .Save, .Copy, .Reuse, .Older, .Newer, .Prompt, .Klein, .ZImage, .Get]
+
+pub fn Knock.code(k: Knock) -> u8 {
+    for i in 0..KNOCKS.len() { if KNOCKS[i] == k { return i.to_u8() } }
+    0
+}
+
+pub fn Knock.of(code: u8) -> Knock { KNOCKS[std.num.min(code.to_u64(), KNOCKS.len() - 1)] }
+
+/// A menu item was picked: its tag is the code, and the tag of `hub`, its target, is the pipe.
+@c_fn("bloodflux_app_picked")
+pub fn picked(hub: Id, _name: Sel, item: Id) needs { Mac } { knock(Mac.tag(hub).to_i32(), Mac.tag(item).to_u8()) }
+
+@c_fn("bloodflux_app_typed")
+pub fn typed(hub: Id, _name: Sel, _note: Id) needs { Mac } { knock(Mac.tag(hub).to_i32(), Knock.Typed.code()) }
+
+/// The cursor moved in the text view, so that is where the typing goes now.
+@c_fn("bloodflux_app_here")
+pub fn here(hub: Id, _name: Sel, _note: Id) needs { Mac } { knock(Mac.tag(hub).to_i32(), Knock.Here.code()) }
+
+/// Tab leaves the prompt, as it does in a form, instead of typing a tab. True when it is dealt with.
+@c_fn("bloodflux_app_command")
+pub fn command(hub: Id, _name: Sel, _view: Id, what: Sel) -> bool needs { Mac } {
+    if what != Mac.selector(c"insertTab:") && what != Mac.selector(c"insertBacktab:") { return false }
+    knock(Mac.tag(hub).to_i32(), Knock.Leave.code())
+    true
+}
+
+@c_fn("bloodflux_app_theme")
+pub fn theme(hub: Id, _name: Sel, _note: Id) needs { Mac } { knock(Mac.tag(hub).to_i32(), Knock.Theme.code()) }
+
+pub fn knock(pipe: i32, code: u8) needs { Mac } { let _ = Mac.write_fd(pipe, [code], 1) }
+
+pub fn words(s: str) -> Id needs { Mac } {
+    provide { std.mem.Arena } {
+        let c = std.ffi.CStr.from_str(s) catch { std.Malformed { .. } => return Mac.string(Mac.string_class(), c"") }
+        Mac.string(Mac.string_class(), c)
+    }
+}
+
+/// The object that menus, the text view and the system report to. What they say goes to `pipe`.
+pub fn make_hub(pipe: i32) -> Option<Id> needs { Mac } {
+    // A menu item, because those can carry a number.
+    let .Some(cls) = Mac.new_class(Mac.item_class(), c"BloodFluxHub", 0) else { return .None }
+    let _ = Mac.add_method(cls, Mac.selector(c"pick:"), Mac.picked(), c"v@:@")
+    let _ = Mac.add_method(cls, Mac.selector(c"typed:"), Mac.typed(), c"v@:@")
+    let _ = Mac.add_method(cls, Mac.selector(c"here:"), Mac.here(), c"v@:@")
+    let _ = Mac.add_method(cls, Mac.selector(c"textView:doCommandBySelector:"), Mac.command(), c"B@:@:")
+    let _ = Mac.add_method(cls, Mac.selector(c"theme:"), Mac.theme(), c"v@:@")
+    Mac.register_class(cls)
+    let hub = Mac.make(cls)
+    Mac.set_tag(hub, pipe.to_i64())
+    Mac.listen(Mac.center(Mac.far_center_class()), hub, Mac.selector(c"theme:"), words("AppleInterfaceThemeChangedNotification"), .None)
+    .Some(hub)
+}
+
+/// One entry of a menu; `code` goes to the pipe when it is picked.
+pub struct Entry { name: str, key: str = "", mods: u64 = COMMAND, code: Knock }
+
+pub const COMMAND: u64 = 1 << 20
+pub const SHIFT: u64 = 1 << 17
+
+/// Adds a menu as the bar's number `at`, and returns its items.
+pub fn add_menu(hub: Id, title: str, at: i64, entries: [Entry]) -> Vec<Id> needs { Mac } {
+    let items: Vec<Id> = []
+    let .Some(bar) = Mac.main_menu(Mac.app(Mac.app_class())) else { return items }
+    let menu = Mac.make(Mac.menu_class())
+    Mac.set_title(menu, words(title))
+    // This program says itself what can be picked.
+    Mac.set_auto_enable(menu, false)
+    for e in entries {
+        let item = Mac.make(Mac.item_class())
+        Mac.set_title(item, words(e.name))
+        Mac.set_key(item, words(e.key))
+        Mac.set_mods(item, e.mods)
+        Mac.set_target(item, hub)
+        Mac.set_action(item, Mac.selector(c"pick:"))
+        Mac.set_tag(item, e.code.code().to_i64())
+        Mac.add_item(menu, item)
+        items.push(item)
+    }
+    let top = Mac.make(Mac.item_class())
+    Mac.set_submenu(top, menu)
+    Mac.insert_item(bar, top, at)
+    items
+}
+
+/// The prompt: a macOS text view over the window's own drawing, so that typing, spelling,
+/// dictation, undo and input methods all work as they do elsewhere.
+@derive(Copy)
+pub struct Prompt { priv window: Id, priv view: Id, priv scroll: Id, priv rest: Id }
+
+/// Lays the text view `x`, `y` points from the window's top left corner.
+pub fn Prompt.open(hub: Id, x: f64, y: f64, w: f64, h: f64) -> Option<Prompt> needs { Mac } {
+    let .Some(window) = Mac.first(Mac.windows(Mac.app(Mac.app_class()))) else { return .None }
+    let root = Mac.content(window)
+    // The view with everything Blood draws.
+    let .Some(rest) = Mac.last(Mac.subviews(root)) else { return .None }
+    let scroll = Mac.scrolling_text(Mac.text_class())
+    Mac.set_frame(scroll, Frame { x, y: Mac.bounds(root).h - y - h, w, h })
+    // Only the gap below it grows with the window.
+    Mac.set_resizing(scroll, 8)
+    Mac.set_background(scroll, false)
+    Mac.hide_scroller(scroll, true)
+    let view = Mac.document(scroll)
+    Mac.set_background(view, false)
+    Mac.set_rich(view, false)
+    Mac.set_undo(view, true)
+    Mac.set_inset(view, Extent { w: 5.0, h: 9.0 })
+    Mac.set_font(view, Mac.system_font(Mac.font_class(), 14.0))
+    Mac.set_label(view, words("Prompt"))
+    Mac.add_view(root, scroll)
+    Mac.listen(Mac.center(Mac.center_class()), hub, Mac.selector(c"typed:"), words("NSTextDidChangeNotification"), .Some(view))
+    // Undo and redo change the text without saying so.
+    for name in ["NSUndoManagerDidUndoChangeNotification", "NSUndoManagerDidRedoChangeNotification"] {
+        Mac.listen(Mac.center(Mac.center_class()), hub, Mac.selector(c"typed:"), words(name), .None)
+    }
+    Mac.listen(Mac.center(Mac.center_class()), hub, Mac.selector(c"here:"), words("NSTextViewDidChangeSelectionNotification"), .Some(view))
+    Mac.set_delegate(view, hub)
+    let p = Prompt { window, view, scroll, rest }
+    p.enter()
+    .Some(p)
+}
+
+pub fn Prompt.text(p: Prompt) -> str needs { Mac } { Mac.utf8(Mac.text_of(p.view)).to_str() ?? "" }
+
+/// Puts `s` in place of all of the prompt, as if it was typed: Command-Z brings the old one back.
+pub fn Prompt.set(p: Prompt, s: str) needs { Mac } {
+    if s == p.text() { p.enter(); return }
+    let (all, to) = (Span { at: 0, len: Mac.length(Mac.text_of(p.view)) }, words(s))
+    Mac.end_undo_group(p.view)
+    if Mac.may_change(p.view, all, to) {
+        Mac.replace(p.view, all, to)
+        Mac.changed(p.view)
+    }
+    Mac.end_undo_group(p.view)
+    p.enter()
+}
+
+/// Height of everything in the window.
+pub fn Prompt.room(p: Prompt) -> f64 needs { Mac } { Mac.bounds(Mac.content(p.window)).h }
+
+/// Makes the text view `h` high, `y` below the window's top.
+pub fn Prompt.stretch(p: Prompt, y: f64, h: f64) needs { Mac } {
+    let f = Mac.frame(p.scroll)
+    let bottom = p.room() - y - h
+    if f.h != h || f.y != bottom { Mac.set_frame(p.scroll, Frame { x: f.x, y: bottom, w: f.w, h }) }
+}
+
+/// Puts the cursor in the prompt.
+pub fn Prompt.enter(p: Prompt) needs { Mac } { let _ = Mac.focus(p.window, p.view) }
+
+/// Gives the keyboard to the rest of the window.
+pub fn Prompt.leave(p: Prompt) needs { Mac } { let _ = Mac.focus(p.window, p.rest) }
+
+pub fn system_is_dark() -> bool needs { Mac } {
+    let name = Mac.name_of(Mac.appearance(Mac.app(Mac.app_class())))
+    (Mac.utf8(name).to_str() ?? "").contains("Dark")
+}

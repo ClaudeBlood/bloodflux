@@ -1,0 +1,210 @@
+/// FLUX.2 klein 4B's drawing model: 5 double blocks, then 20 single ones, with 8-bit weights and inputs.
+namespace bloodflux
+
+const DIM: u64 = 3072
+const MLP: u64 = 9216
+const DOUBLES: u64 = 5
+const SINGLES: u64 = 20
+const TEXT_DIM: u64 = 7680
+/// Numbers per picture token.
+pub const LATENT: u64 = 128
+const BUILD: Build = Build { dim: DIM, latent: LATENT, wide: DIM + MLP, result: 0, shifts: 17 }
+
+/// One half (picture or text) of a double block.
+@derive(Copy)
+struct Side { qkv: Packed, nq: Buf, nk: Buf, out: Packed, up: Packed, down: Packed }
+
+@derive(Copy)
+struct Double { image: Side, text: Side }
+
+@derive(Copy)
+struct Single { qkv: Packed, up: Packed, nq: Buf, nk: Buf, out: Packed }
+
+pub struct Transformer {
+    embed_image: Buf
+    embed_text: Buf
+    time_in: Buf
+    time_out: Buf
+    mod_image: Buf
+    mod_text: Buf
+    mod_single: Buf
+    mod_last: Buf
+    last: Buf
+    doubles: Vec<Double>
+    singles: Vec<Single>
+}
+
+priv fn side(mut g: Gpu, mut ws: Weights, block: str, qkv: [str; 3], norms: [str; 2], out: str, ff: str) -> Side needs { Mtl, Disk, std.tasks.Tasks } fails { Trouble } {
+    let s = Side {
+        qkv: packed(g, mut ws, 3 * DIM, DIM)?
+        nq: ws.keep(g, "$block.attn.${norms[0]}.weight", 128)?
+        nk: ws.keep(g, "$block.attn.${norms[1]}.weight", 128)?
+        out: packed(g, mut ws, DIM, DIM)?
+        up: packed(g, mut ws, 2 * MLP, DIM)?
+        down: packed(g, mut ws, DIM, MLP)?
+    }
+    for i in 0..3 { pack(mut g, mut ws, "$block.attn.${qkv[i]}", s.qkv, i * DIM, DIM, DIM, 1.0)? }
+    pack(mut g, mut ws, "$block.attn.$out", s.out, 0, DIM, DIM, 1.0)?
+    pack(mut g, mut ws, "$block.$ff.linear_in", s.up, 0, 2 * MLP, DIM, 1.0)?
+    pack(mut g, mut ws, "$block.$ff.linear_out", s.down, 0, DIM, MLP, 1.0)?
+    s
+}
+
+pub fn Transformer.open(mut g: Gpu, mut ws: Weights) -> Transformer needs { Mtl, Disk, std.tasks.Tasks } fails { Trouble } {
+    let t = Transformer {
+        embed_image: ws.keep(g, "x_embedder.weight", DIM * LATENT)?
+        embed_text: ws.keep(g, "context_embedder.weight", DIM * TEXT_DIM)?
+        time_in: ws.keep(g, "time_guidance_embed.timestep_embedder.linear_1.weight", DIM * 256)?
+        time_out: ws.keep(g, "time_guidance_embed.timestep_embedder.linear_2.weight", DIM * DIM)?
+        mod_image: ws.keep(g, "double_stream_modulation_img.linear.weight", 6 * DIM * DIM)?
+        mod_text: ws.keep(g, "double_stream_modulation_txt.linear.weight", 6 * DIM * DIM)?
+        mod_single: ws.keep(g, "single_stream_modulation.linear.weight", 3 * DIM * DIM)?
+        mod_last: ws.keep(g, "norm_out.linear.weight", 2 * DIM * DIM)?
+        last: ws.keep(g, "proj_out.weight", LATENT * DIM)?
+        doubles: []
+        singles: []
+    }
+    for i in 0..DOUBLES {
+        let block = "transformer_blocks.$i"
+        let image = side(mut g, mut ws, block, ["to_q", "to_k", "to_v"], ["norm_q", "norm_k"], "to_out.0", "ff")?
+        let text = side(mut g, mut ws, block, ["add_q_proj", "add_k_proj", "add_v_proj"], ["norm_added_q", "norm_added_k"], "to_add_out", "ff_context")?
+        t.doubles.push(Double { image, text })
+    }
+    for i in 0..SINGLES {
+        let block = "single_transformer_blocks.$i.attn"
+        let all = packed(g, mut ws, 3 * DIM + 2 * MLP, DIM)?
+        pack(mut g, mut ws, "$block.to_qkv_mlp_proj", all, 0, 3 * DIM + 2 * MLP, DIM, 1.0)?
+        let out = packed(g, mut ws, DIM, DIM + MLP)?
+        pack(mut g, mut ws, "$block.to_out", out, 0, DIM, DIM + MLP, 1.0)?
+        t.singles.push(Single {
+            qkv: all
+            up: Packed { w: all.w.skip(3 * DIM * DIM), s: all.s.skip(3 * DIM * 4) }
+            nq: ws.keep(g, "$block.norm_q.weight", 128)?
+            nk: ws.keep(g, "$block.norm_k.weight", 128)?
+            out
+        })
+    }
+    t
+}
+
+/// Where a token sits, as rotations: 16 speeds for each of (time, row, column, word).
+priv fn turns(place: [u64; 4], mut out: Vec<f32>) {
+    let cos: [f32; 64] = [1.0; 64]
+    let sin: [f32; 64] = [0.0; 64]
+    for axis in 0..4 {
+        if place[axis] == 0 { continue }
+        for j in 0..16 {
+            let a = place[axis].to_f64() * std.f64.pow(2000.0, -(j.to_f64()) / 16.0)
+            cos[axis * 16 + j] = std.f64.cos(a).to_f32()
+            sin[axis * 16 + j] = std.f64.sin(a).to_f32()
+        }
+    }
+    for i in 0..32 {
+        out.push(cos[2 * i])
+        out.push(cos[2 * i + 1])
+        out.push(sin[2 * i])
+        out.push(sin[2 * i + 1])
+    }
+}
+
+/// Memory for pictures of `w` by `h` tokens.
+pub fn Transformer.canvas(g: Gpu, w: u64, h: u64) -> Canvas needs { Mtl } fails { Trouble } {
+    let c = Canvas.open(g, BUILD, w, h, TEXT + w * h)?
+    let spin: Vec<f32> = Vec.with_capacity(c.rows * 128)
+    for i in 0..TEXT { turns([0, 0, 0, i], mut spin) }
+    for y in 0..h { for x in 0..w { turns([0, y, x, 0], mut spin) } }
+    g.fill(c.spin, spin)
+    c
+}
+
+/// Takes in the text model's output: 512 rows of 7680 numbers.
+pub fn Transformer.read_text(t: Transformer, mut g: Gpu, c: Canvas, text: Buf) needs { Mtl } fails { Trouble } {
+    full(mut g, "mm_float_float", [text, t.embed_text, c.text], TEXT, DIM, TEXT_DIM, 1.0)?
+}
+
+/// Puts text and latents side by side, and works out the shifts for noise level `sigma`.
+pub fn Transformer.begin(t: Transformer, mut g: Gpu, c: Canvas, sigma: f32) needs { Mtl } fails { Trouble } {
+    c.set_time(g, sigma.to_f64() * 1000.0)
+    let d = DIM.to_u32()
+    g.run("row_times", [c.time, t.time_in, c.temb.skip(DIM * 4)], Args { k: 256 }, DIM, 1, 1, 32)?
+    g.run("copy", [c.text, c.x], .{}, TEXT * DIM / 32, 1, 1, 32)?
+    let image = c.w * c.h
+    full(mut g, "mm_float_float", [c.latents, t.embed_image, c.row(TEXT)], image, DIM, LATENT, 1.0)?
+    g.sync()
+    g.run("row_times", [c.temb.skip(DIM * 4), t.time_out, c.temb], Args { k: d, h: 1 }, DIM, 1, 1, 32)?
+    g.sync()
+    let by = Args { k: d, h: 1 }
+    g.run("row_times", [c.temb, t.mod_image, c.shifts], by, 6 * DIM, 1, 1, 32)?
+    g.run("row_times", [c.temb, t.mod_text, c.shifts.skip(6 * DIM * 4)], by, 6 * DIM, 1, 1, 32)?
+    g.run("row_times", [c.temb, t.mod_single, c.shifts.skip(12 * DIM * 4)], by, 3 * DIM, 1, 1, 32)?
+    g.run("row_times", [c.temb, t.mod_last, c.shifts.skip(15 * DIM * 4)], by, 2 * DIM, 1, 1, 32)?
+    g.sync()
+}
+
+priv fn prep(mut g: Gpu, c: Canvas, p: Part, shift: u64) needs { Mtl } fails { Trouble } {
+    g.run("prep", [c.row(p.at), c.shift(shift), c.shift(shift + 1), c.packed.skip(p.at * DIM), c.scale.skip(p.at * 4)], .{}, p.m, 1, 1, 32)?
+}
+
+pub fn Transformer.double(t: Transformer, mut g: Gpu, c: Canvas, i: u64) needs { Mtl } fails { Trouble } {
+    let b = t.doubles[i]
+    let parts = [Part { at: TEXT, m: c.w * c.h }, Part { at: 0, m: TEXT }]
+    let sides = [b.image, b.text]
+    for s in 0..2 { prep(mut g, c, parts[s], 6 * s)? }
+    g.sync()
+    for s in 0..2 { layer(mut g, "mm8", c, parts[s], sides[s].qkv, 3 * DIM, DIM, 3 * DIM, [c.qkv.skip(parts[s].at * DIM * 6)])? }
+    g.sync()
+    for s in 0..2 { heads(mut g, c, parts[s], sides[s].nq, sides[s].nk)? }
+    g.sync()
+    attend(mut g, c, Part { at: 0, m: c.rows }, DIM)?
+    g.sync()
+    requant(mut g, c, Part { at: 0, m: c.rows }, DIM)?
+    g.sync()
+    for s in 0..2 { layer(mut g, "mm8_add", c, parts[s], sides[s].out, DIM, DIM, DIM, [c.row(parts[s].at), c.shift(6 * s + 2)])? }
+    g.sync()
+    for s in 0..2 { prep(mut g, c, parts[s], 6 * s + 3)? }
+    g.sync()
+    for s in 0..2 { layer(mut g, "mm8_gate", c, parts[s], sides[s].up, MLP, DIM, MLP, [c.mix.skip(parts[s].at * MLP * 2)])? }
+    g.sync()
+    requant(mut g, c, Part { at: 0, m: c.rows }, MLP)?
+    g.sync()
+    for s in 0..2 { layer(mut g, "mm8_add", c, parts[s], sides[s].down, DIM, MLP, DIM, [c.row(parts[s].at), c.shift(6 * s + 5)])? }
+    g.sync()
+}
+
+pub fn Transformer.single(t: Transformer, mut g: Gpu, c: Canvas, i: u64) needs { Mtl } fails { Trouble } {
+    let b = t.singles[i]
+    let all = Part { at: 0, m: c.rows }
+    let wide = DIM + MLP
+    prep(mut g, c, all, 12)?
+    g.sync()
+    layer(mut g, "mm8", c, all, b.qkv, 3 * DIM, DIM, 3 * DIM, [c.qkv])?
+    layer(mut g, "mm8_gate", c, all, b.up, MLP, DIM, wide, [c.mix.skip(DIM * 2)])?
+    g.sync()
+    heads(mut g, c, all, b.nq, b.nk)?
+    g.sync()
+    attend(mut g, c, all, wide)?
+    g.sync()
+    requant(mut g, c, all, wide)?
+    g.sync()
+    layer(mut g, "mm8_add", c, all, b.out, DIM, wide, DIM, [c.x, c.shift(14)])?
+    g.sync()
+}
+
+/// The last layer: which way each latent should move, into `c.flow`.
+pub fn Transformer.end(t: Transformer, mut g: Gpu, c: Canvas) needs { Mtl } fails { Trouble } {
+    let image = c.w * c.h
+    g.run("prep_float", [c.row(TEXT), c.shift(16), c.shift(15), c.mix], .{}, image, 1, 1, 32)?
+    g.sync()
+    full(mut g, "mm_float_float", [c.mix, t.last, c.flow], image, LATENT, DIM, 1.0)?
+    g.sync()
+}
+
+/// One step from noise level `from` to `to`.
+pub fn Transformer.step(t: Transformer, mut g: Gpu, c: Canvas, from: f32, to: f32) needs { Mtl } fails { Trouble } {
+    t.begin(mut g, c, from)?
+    for i in 0..DOUBLES { t.double(mut g, c, i)? }
+    for i in 0..SINGLES { t.single(mut g, c, i)? }
+    t.end(mut g, c)?
+    g.run("step", [c.latents, c.flow], Args { x: to - from }, up(c.w * c.h * LATENT, 32), 1, 1, 32)?
+    g.sync()
+}

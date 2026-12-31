@@ -1,0 +1,369 @@
+/// Tests that need no model. The GPU kernels are checked against plain sums on the CPU.
+namespace bloodflux
+
+/// Numbers from -1 to 1 that look random but never change.
+fn some(n: u64, salt: u64) -> Vec<f32> {
+    [std.f64.sin((i + 1).to_f64() * 12.9898 + salt.to_f64() * 78.233).to_f32() for i in 0..n]
+}
+
+fn bfloats(xs: [f32]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for x in xs {
+        let bits = std.f32.to_bits(x)
+        out.push((bits >> 16 & 0xFF).to_u8())
+        out.push((bits >> 24).to_u8())
+    }
+    out
+}
+
+fn halves(xs: [f32]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for x in xs {
+        let bits = std.f16.to_bits(x.to_f16())
+        out.push((bits & 0xFF).to_u8())
+        out.push((bits >> 8).to_u8())
+    }
+    out
+}
+
+/// What a kernel gets for `xs` stored in fewer bits.
+fn from_bfloats(b: [u8]) -> Vec<f32> { [std.f32.from_bits((b[2 * i].to_u32() | (b[2 * i + 1].to_u32() << 8)) << 16) for i in 0..b.len() / 2] }
+
+fn from_halves(b: [u8]) -> Vec<f32> { [std.f16.from_bits(b[2 * i].to_u16() | (b[2 * i + 1].to_u16() << 8)).to_f32() for i in 0..b.len() / 2] }
+
+fn from_floats(b: [u8]) -> Vec<f32> {
+    [std.f32.from_bits(b[4 * i].to_u32() | (b[4 * i + 1].to_u32() << 8) | (b[4 * i + 2].to_u32() << 16) | (b[4 * i + 3].to_u32() << 24)) for i in 0..b.len() / 4]
+}
+
+/// Size of the difference, relative to `want`.
+fn gap(got: [f32], want: [f32]) -> f64 {
+    let (d, s) = (0.0f64, 0.0f64)
+    for i in 0..want.len() {
+        let (a, b) = (got[i].to_f64(), want[i].to_f64())
+        d += (a - b) * (a - b)
+        s += b * b
+    }
+    std.f64.sqrt(d / s)
+}
+
+/// `a` (m rows of k) times the rows of `w` (n rows of k).
+fn times(a: [f32], w: [f32], m: u64, n: u64, k: u64) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for i in 0..m {
+        for j in 0..n {
+            let sum = 0.0f64
+            for x in 0..k { sum += a[i * k + x].to_f64() * w[j * k + x].to_f64() }
+            out.push(sum.to_f32())
+        }
+    }
+    out
+}
+
+test "noise levels match the model's own schedule" {
+    let small = noise_levels(4, 1024)
+    let large = noise_levels(4, 4096)
+    let want_small: [f32; 5] = [1.0, 0.958085, 0.883982, 0.717497, 0.0]
+    let want_large: [f32; 5] = [1.0, 0.967384, 0.908144, 0.7672, 0.0]
+    for i in 0..5 {
+        assert std.f32.abs(small[i] - want_small[i]) < 1.0e-5
+        assert std.f32.abs(large[i] - want_large[i]) < 1.0e-5
+    }
+    assert noise_levels(1, 256).len() == 2
+    // From Z-Image's own settings.
+    let even = even_levels(8)
+    let want_even: [f32; 9] = [1.0, 0.954545, 0.9, 0.833333, 0.75, 0.642857, 0.5, 0.3, 0.0]
+    for i in 0..9 { assert std.f32.abs(even[i] - want_even[i]) < 1.0e-5 }
+}
+
+test "saved files get numbers" {
+    assert numbered("a/fox.png", 3) == "a/fox-3.png"
+    assert numbered("fox", 12) == "fox-12.png"
+    assert short(1.956) == "1.96"
+    assert short(0.05) == "0.05"
+}
+
+const TINY_VOCAB: str = r##"{"a": 1, "b": 2, "c": 3, "bc": 10, "ab": 11, "Ġ": 4, "Ġa": 12, "Ċ": 5, "Ã": 6, "©": 7, "Ã©": 13, "1": 8}"##
+
+test "words are joined in the order the model learned" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("vocab.json", TINY_VOCAB)?
+        std.sys.write_text("tokenizer_config.json", r##"{"added_tokens_decoder": {"90": {"content": "<|x|>"}, "91": {"content": "<|x|>y"}}}"##)?
+        let t = Tokenizer.open(".")?
+        // "bc" was learned before "ab".
+        assert t.encode("abc") == [1, 10]
+        assert t.encode("ab") == [11]
+        // The last blank goes with the next word, the others stay together.
+        assert t.encode("a a") == [1, 12]
+        assert t.encode("a  a") == [1, 4, 12]
+        assert t.encode("a  ") == [1, 4, 4]
+        assert t.encode("11\na") == [8, 8, 5, 1]
+        // Two bytes in UTF-8.
+        assert t.encode("é") == [13]
+        assert t.encode("ab<|x|>a") == [11, 90, 1]
+        assert t.encode("").is_empty()
+    }
+}
+
+test "prompts are always 512 pieces" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("vocab.json", TINY_VOCAB)?
+        std.sys.write_text("tokenizer_config.json", r##"{"added_tokens_decoder": {}}"##)?
+        let t = Tokenizer.open(".")?
+        let (ids, real) = t.prompt("a", .Klein)
+        assert ids.len() == 512 && real < 20 && ids[real] == PAD && ids[511] == PAD
+        let long = ""
+        for _ in 0..600 { long.push("1") }
+        let (ids, real) = t.prompt(long, .ZImage)
+        assert ids.len() == 512 && real == 512
+    }
+}
+
+test "tensors are read from a file, and bad files are refused" {
+    provide { std.sys.Host, Mtl, Disk, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bloodflux")?
+        defer std.r#test.TempDir.close(move dir) catch { std.sys.IoError { path, .. } => { let _ = dbg("left behind: $path") } }
+        let head = r##"{"__metadata__": {"format": "pt"}, "one": {"dtype": "BF16", "shape": [2, 2], "data_offsets": [0, 8]}, "two": {"dtype": "BF16", "shape": [3], "data_offsets": [8, 14]}}"##
+        let file = std.bytes.Bytes.new()
+        file.push_u64_le(head.len())
+        file.push_str(head)
+        for i in 1..15 { file.push_byte(i.to_u8()) }
+        let whole = std.bytes.Bytes.into_vec(move file)
+        std.sys.Fs.write(dir.join("ok"), whole)?
+        whole.truncate(whole.len() - 1)
+        std.sys.Fs.write(dir.join("short"), whole)?
+
+        let g = Gpu.open("")?
+        let ws = Weights.new()
+        ws.add(dir.join("ok"))?
+        let two = ws.keep(g, "two", 3)?
+        let missing = try { ws.keep(g, "three", 1)?; "found" } catch { Trouble { why } => why }
+        assert missing == "the model has no tensor three"
+        let size = try { ws.keep(g, "two", 4)?; "found" } catch { Trouble { why } => why }
+        assert size == "two has 3 numbers instead of 4"
+        let _ = ws.close(mut g)?
+        assert g.read(two, 6) == [9, 10, 11, 12, 13, 14]
+
+        let ws = Weights.new()
+        let cut = try { ws.add(dir.join("short"))?; "fine" } catch {
+            Trouble { why } => why
+            std.sys.IoError { .. } => "io"
+        }
+        assert cut.ends_with("is cut short")
+    }
+}
+
+test "noise is the same as MLX's for the same seed" {
+    provide { Mtl } {
+        let g = Gpu.open(KERNELS)?
+        let out = g.alloc(1024 * 128 * 4)?
+        g.run("noise", [out], .{ m: 1024 * 128, k: 128, w: 32, h: 32, seed_low: 7 }, 2048, 1, 1, 32)?
+        let _ = g.finish()?
+        let got = from_floats(g.read(out, 32))
+        let want: [f32; 8] = [-0.84765625, -1.375, 2.59375, -0.197265625, 0.279296875, -2.921875, 0.59765625, -0.1064453125]
+        assert gap(got, want) < 0.001
+        // Z-Image lays it out by channel, row and column; here 3 by 2 tokens.
+        let out = g.alloc(6 * 64 * 4)?
+        g.run("noise_z", [out], .{ m: 6 * 64, w: 3, h: 2, seed_low: 42 }, 6, 1, 1, 32)?
+        let _ = g.finish()?
+        let all = from_floats(g.read(out, 6 * 64 * 4))
+        let want: [f32; 5] = [0.17578125, 0.267578125, -0.419921875, 0.44921875, 0.09814453125]
+        assert gap([all[0], all[16], all[32], all[339], all[383]], want) < 0.001
+    }
+}
+
+/// Rows of `k` numbers divided by their root mean square, times `after`.
+fn normed(xs: [f32], after: [f32], k: u64) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for r in 0..xs.len() / k {
+        let sum = 0.0f64
+        for i in 0..k { sum += xs[r * k + i].to_f64() * xs[r * k + i].to_f64() }
+        let inv = 1.0 / std.f64.sqrt(sum / k.to_f64())
+        for i in 0..k { out.push((xs[r * k + i].to_f64() * inv * after[i].to_f64()).to_f32()) }
+    }
+    out
+}
+
+test "results are normed, added and packed for the next layer" {
+    provide { Mtl } {
+        let g = Gpu.open(KERNELS)?
+        let (m, k) = (3u64, Z_DIM)
+        let (x, y, gate, gain) = (some(m * k, 1), halves(some(m * k, 2)), some(k, 3), some(k, 4))
+        let (after, before) = (bfloats(some(k, 5)), bfloats(some(k, 6)))
+        let (sum, packed, scale) = (g.floats(x)?, g.alloc(m * k)?, g.alloc(m * 4)?)
+        g.run("join", [sum, g.bytes(y)?, g.bytes(after)?, g.floats(gate)?, g.bytes(before)?, g.floats(gain)?, packed, scale], .{}, m, 1, 1, 32)?
+        let _ = g.finish()?
+        let add = normed(from_halves(y), from_bfloats(after), k)
+        let want = [x[i] + add[i] * gate[i % k] for i in 0..m * k]
+        assert gap(from_floats(g.read(sum, m * k * 4)), want) < 1.0e-5
+        let next = normed(want, from_bfloats(before), k)
+        let (bytes, scales) = (g.read(packed, m * k), from_floats(g.read(scale, m * 4)))
+        let got = [(if bytes[i] > 127 { bytes[i].to_i32() - 256 } else { bytes[i].to_i32() }).to_f32() * scales[i / k] for i in 0..m * k]
+        assert gap(got, [next[i] * gain[i % k] for i in 0..m * k]) < 0.02
+    }
+}
+
+test "layers with a bias match exact sums" {
+    provide { Mtl } {
+        let g = Gpu.open(KERNELS)?
+        let (m, n, k) = (70u64, 100u64, 64u64)
+        let (a, w, bias) = (some(m * k, 1), bfloats(some(n * k, 2)), bfloats(some(n, 3)))
+        let (out, row) = (g.alloc(m * n * 4)?, g.alloc(n * 4)?)
+        let (ga, gw, gb) = (g.floats(a)?, g.bytes(w)?, g.bytes(bias)?)
+        full(mut g, "mm_plus_float", [ga, gw, gb, out], m, n, k, 0.5)?
+        g.run("row_plus", [ga, gw, gb, row], .{ n: 100, k: 64 }, n, 1, 1, 32)?
+        let _ = g.finish()?
+        let (sums, b) = (times(a, from_bfloats(w), m, n, k), from_bfloats(bias))
+        assert gap(from_floats(g.read(out, m * n * 4)), [(sums[i] + b[i % n]) * 0.5 for i in 0..m * n]) < 1.0e-4
+        assert gap(from_floats(g.read(row, n * 4)), [sums[i] + b[i] for i in 0..n]) < 1.0e-4
+    }
+}
+
+test "8-bit layers match exact sums" {
+    provide { Mtl } {
+        let g = Gpu.open(KERNELS)?
+        // Fewer rows than a tile, more than one tile of outputs.
+        let (m, n, k) = (70u64, 128u64, 256u64)
+        let (a, w) = (some(m * k, 1), some(2 * n * k, 2))
+        let (ha, bw) = (halves(a), bfloats(w))
+        let (a8, sa, w8, sw) = (g.alloc(m * k)?, g.alloc(m * 4)?, g.alloc(2 * n * k)?, g.alloc(2 * n * 4)?)
+        g.run("quant", [g.bytes(ha)?, a8, sa], .{ k: 256 }, m, 1, 1, 32)?
+        g.run("pack_rows", [g.bytes(bw)?, w8, sw], .{ k: 256, x: 1.0 }, 2 * n, 1, 1, 32)?
+        g.sync()
+        let shape = Args { m: 70, n: 128, k: 256, span: 128 }
+        let (plain, gated) = (g.alloc(m * n * 2)?, g.alloc(m * n * 2)?)
+        g.run("mm8", [a8, sa, w8, sw, plain], shape, 2, 1, 1, 128)?
+        g.run("mm8_gate", [a8, sa, w8, sw, gated], shape, 2, 1, 1, 128)?
+        let start = some(m * n, 3)
+        let gate = some(n, 4)
+        let sum = g.floats(start)?
+        g.run("mm8_add", [a8, sa, w8, sw, sum, g.floats(gate)?], shape, 2, 1, 1, 128)?
+        let _ = g.finish()?
+
+        let (fa, fw) = (from_halves(ha), from_bfloats(bw))
+        let first = times(fa, fw[0..n * k], m, n, k)
+        let second = times(fa, fw[n * k..], m, n, k)
+        assert gap(from_halves(g.read(plain, m * n * 2)), first) < 0.03
+        let want = [first[i] / (1.0f32 + std.f32.exp(-first[i])) * second[i] for i in 0..m * n]
+        assert gap(from_halves(g.read(gated, m * n * 2)), want) < 0.04
+        let want = [start[i] + gate[i % n] * first[i] for i in 0..m * n]
+        assert gap(from_floats(g.read(sum, m * n * 4)), want) < 0.03
+    }
+}
+
+/// Attention of one head, `rows` rows of 128; row i sees the keys below `seen(i)`.
+fn attention_sums(q: [f32], k: [f32], v: [f32], rows: u64, len: u64, masked: bool) -> Vec<f32> {
+    let scores = times(q, k, rows, rows, 128)
+    let out: Vec<f32> = []
+    for i in 0..rows {
+        let seen = if masked { std.num.min(i + 1, len) } else { rows }
+        let e = [std.f64.exp(scores[i * rows + j].to_f64() / std.f64.sqrt(128.0)) for j in 0..seen]
+        let all = 0.0f64
+        for x in e { all += x }
+        for c in 0..128 {
+            let sum = 0.0f64
+            for j in 0..seen { sum += e[j] * v[j * 128 + c].to_f64() }
+            out.push((sum / all).to_f32())
+        }
+    }
+    out
+}
+
+test "attention matches exact sums" {
+    provide { Mtl } {
+        let g = Gpu.open(KERNELS)?
+        // 77 rows: neither the queries nor the keys fill their last block.
+        let (rows, span) = (77u64, 128u64)
+        let (q, k, v) = ([3.0f32 * x for x in some(span * 128, 1)], [3.0f32 * x for x in some(span * 128, 2)], some(span * 128, 3))
+        let (hq, hk, hv) = (halves(q), halves(k), halves(v))
+        let (bq, bk, bv) = (g.bytes(hq)?, g.bytes(hk)?, g.bytes(hv)?)
+        let (q8, k8, qs, ks) = (g.alloc(span * 128)?, g.alloc(span * 128)?, g.alloc(span * 4)?, g.alloc(span * 4)?)
+        g.run("quant", [bq, q8, qs], .{ k: 128 }, span, 1, 1, 32)?
+        g.run("quant", [bk, k8, ks], .{ k: 128 }, span, 1, 1, 32)?
+        g.sync()
+        let (open, masked) = (g.alloc(rows * 256)?, g.alloc(rows * 256)?)
+        let shape = Args { m: 77, k: 128, span: 128, len: 50 }
+        g.run("attention", [q8, k8, bv, open, qs, ks], shape, 2, 1, 1, 128)?
+        g.run("attention_text", [bq, bk, bv, masked], shape, 2, 1, 1, 128)?
+        let _ = g.finish()?
+        let (fq, fk, fv) = (from_halves(hq), from_halves(hk), from_halves(hv))
+        assert gap(from_halves(g.read(open, rows * 256)), attention_sums(fq, fk, fv, rows, 0, false)) < 0.03
+        assert gap(from_halves(g.read(masked, rows * 256)), attention_sums(fq, fk, fv, rows, 50, true)) < 0.005
+    }
+}
+
+test "convolution matches exact sums" {
+    provide { Mtl } {
+        let g = Gpu.open(KERNELS)?
+        // 5 by 3 pixels, 64 channels in and out.
+        let (w, h, c) = (5u64, 3u64, 64u64)
+        let (a, k, b) = (some(w * h * c, 1), some(c * c * 9, 2), some(c, 3))
+        let (ha, bk, bb) = (halves(a), bfloats(k), bfloats(b))
+        let (framed, packed, out) = (g.alloc((w + 2) * (h + 2) * c * 2)?, g.alloc(c * c * 18 + 64)?, g.alloc(w * h * c * 2)?)
+        let shape = Args { w: 5, h: 3, k: 64, n: 64 }
+        g.run("frame_plain", [g.bytes(ha)?, framed], shape, w + 2, h + 2, 1, 32)?
+        g.run("pack_conv", [g.bytes(bk)?, packed], shape, c, 1, 1, 32)?
+        g.sync()
+        g.run("conv", [framed, packed, g.bytes(bb)?, out], shape, 1, 1, h, 128)?
+        let _ = g.finish()?
+        let (fa, fk, fb) = (from_halves(ha), from_bfloats(bk), from_bfloats(bb))
+        let want: Vec<f32> = []
+        for y in 0..h { for x in 0..w { for n in 0..c {
+            let sum = fb[n].to_f64()
+            for dy in 0..3 { for dx in 0..3 {
+                let (yy, xx) = (y + dy, x + dx)
+                if yy < 1 || xx < 1 || yy > h || xx > w { continue }
+                for i in 0..c { sum += fa[((yy - 1) * w + xx - 1) * c + i].to_f64() * fk[((n * c + i) * 3 + dy) * 3 + dx].to_f64() }
+            } }
+            want.push(sum.to_f32())
+        } } }
+        assert gap(from_halves(g.read(out, w * h * c * 2)), want) < 0.002
+    }
+}
+
+test "a glimpse is a picture of the right size, and an even canvas gives an even picture" {
+    let (w, h) = (6u64, 4u64)
+    for model in MODELS {
+        let p = glimpse(Vec.filled(w * h * 4 * channels(model), 0.0f32), w, h, model)
+        assert p.pixels.len() == p.w.to_u64() * p.h.to_u64() * 4
+        assert p.w.to_u64() * h == p.h.to_u64() * w
+        let middle = (p.h.to_u64() / 2 * p.w.to_u64() + p.w.to_u64() / 2) * 4
+        for c in 0..4 { assert p.pixels[middle + c] == p.pixels[middle + 4 + c] }
+    }
+}
+
+test "downloads are known to the byte" {
+    provide { std.sys.Host } {
+        // Nothing is there, so both models need all of their files.
+        assert Model.Klein.left("/no/such/folder").bytes == 15_966_994_851
+        assert Model.ZImage.left("/no/such/folder").bytes == 32_835_126_355
+        assert Model.ZImage.find("/no/such/folder") is .None
+    }
+    for m in MODELS { for f in [f.clone() for f in m.own_files()] { assert f.id.len() == 64 || f.id.len() == 40 } }
+}
+
+test "a download is checked by its contents" {
+    provide { std.sys.Host, Unix } {
+        let dir = std.r#test.TempDir.with_prefix("bloodflux")?
+        defer std.r#test.TempDir.close(move dir) catch { std.sys.IoError { path, .. } => { let _ = dbg("left behind: $path") } }
+        let path = "${dir.path()}/hello"
+        std.sys.write_text(path, "hello\n")?
+        let f = Fetch.new()
+        // `shasum -a 256` and `git hash-object` of the same six bytes.
+        assert is_whole(path, 6, "5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03", f)?
+        assert is_whole(path, 6, "ce013625030ba8dba906f756967f9e9ca394464a", f)?
+        assert !is_whole(path, 6, "ce013625030ba8dba906f756967f9e9ca394464b", f)?
+        assert !is_whole(path, 7, "ce013625030ba8dba906f756967f9e9ca394464a", f)?
+    }
+}
+
+test "a download says how far it is" {
+    assert gigabytes(15_966_994_851) == "16.0 GB" && gigabytes(49_999_999) == "0.0 GB"
+    let p = Pace { got: 0, at: 0 }
+    assert p.words(16_000_000_000) == "0.0 of 16.0 GB"
+    p.see(100_000_000, 1_000_000_000)
+    assert p.words(16_000_000_000) == "0.1 of 16.0 GB, 100 MB/s, 3 min left"
+    p.see(15_990_000_000, 160_000_000_000)
+    assert p.words(16_000_000_000).ends_with("under 1 min left")
+    p.see(16_000_000_000, 161_000_000_000)
+    assert p.words(16_000_000_000) == "Checking the files…"
+}

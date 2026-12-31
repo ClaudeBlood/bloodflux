@@ -1,0 +1,146 @@
+[
+ {
+  "model": "klein",
+  "size": 512,
+  "program": "bloodflux",
+  "seconds": 0.63,
+  "all": [
+   0.64,
+   0.62,
+   0.64,
+   0.63
+  ]
+ },
+ {
+  "model": "klein",
+  "size": 512,
+  "program": "mflux, 16-bit",
+  "seconds": 1.09,
+  "all": [
+   1.38,
+   1.12,
+   1.09,
+   1.08
+  ]
+ },
+ {
+  "model": "klein",
+  "size": 512,
+  "program": "mflux, 8-bit",
+  "seconds": 1.32,
+  "all": [
+   1.55,
+   1.35,
+   1.31,
+   1.32
+  ]
+ },
+ {
+  "model": "klein",
+  "size": 1024,
+  "program": "bloodflux",
+  "seconds": 1.95,
+  "all": [
+   1.98,
+   1.95,
+   1.95,
+   1.95
+  ]
+ },
+ {
+  "model": "klein",
+  "size": 1024,
+  "program": "mflux, 16-bit",
+  "seconds": 3.52,
+  "all": [
+   3.84,
+   3.53,
+   3.52,
+   3.52
+  ]
+ },
+ {
+  "model": "klein",
+  "size": 1024,
+  "program": "mflux, 8-bit",
+  "seconds": 3.84,
+  "all": [
+   4.19,
+   3.84,
+   3.84,
+   3.83
+  ]
+ },
+ {
+  "model": "z-image",
+  "size": 512,
+  "program": "bloodflux",
+  "seconds": 1.28,
+  "all": [
+   1.29,
+   1.28,
+   1.28,
+   1.3
+  ]
+ },
+ {
+  "model": "z-image",
+  "size": 512,
+  "program": "mflux, 16-bit",
+  "seconds": 4.6,
+  "all": [
+   4.81,
+   4.6,
+   4.62,
+   4.54
+  ]
+ },
+ {
+  "model": "z-image",
+  "size": 512,
+  "program": "mflux, 8-bit",
+  "seconds": 4.46,
+  "all": [
+   4.71,
+   4.44,
+   4.49,
+   4.46
+  ]
+ },
+ {
+  "model": "z-image",
+  "size": 1024,
+  "program": "bloodflux",
+  "seconds": 5.27,
+  "all": [
+   5.3,
+   5.27,
+   5.27,
+   5.27
+  ]
+ },
+ {
+  "model": "z-image",
+  "size": 1024,
+  "program": "mflux, 16-bit",
+  "seconds": 26.67,
+  "all": [
+   19.05,
+   25.41,
+   27.77,
+   26.67
+  ]
+ },
+ {
+  "model": "z-image",
+  "size": 1024,
+  "program": "mflux, 8-bit",
+  "seconds": 17.55,
+  "all": [
+   17.7,
+   16.81,
+   18.21,
+   17.55
+  ]
+ }
+]
