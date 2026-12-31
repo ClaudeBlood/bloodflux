@@ -114,6 +114,7 @@ pub struct State {
     layers: Vec<Layer> = []
     /// One for each of `bloodflux.MODELS`.
     covers: [Cover; 2] = [Cover {}, Cover {}]
+    logo: ui.ImageId = ui.ImageId.none()
     wishes: Vec<Wish> = []
     orders: u64 = 0
     layer_key: u64 = 0

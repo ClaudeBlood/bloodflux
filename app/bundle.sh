@@ -10,7 +10,7 @@ blood build bloodflux.app.main -o "$app/Contents/MacOS/BloodFlux"
 # Made from app/icon/BloodFlux.icon, which Icon Composer opens. After a change, with Xcode:
 # actool app/icon/BloodFlux.icon --compile app/icon --app-icon BloodFlux --platform macosx \
 #     --minimum-deployment-target 26.0 --output-partial-info-plist /dev/null
-cp app/icon/Assets.car app/icon/BloodFlux.icns "$app/Contents/Resources/"
+cp app/icon/Assets.car app/icon/BloodFlux.icns app/icon/logo.png "$app/Contents/Resources/"
 cp -R app/covers LICENSE LICENSE-MLX licenses "$app/Contents/Resources/"
 cat > "$app/Contents/Info.plist" <<'P'
 <?xml version="1.0" encoding="UTF-8"?>

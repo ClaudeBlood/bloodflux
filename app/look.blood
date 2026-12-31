@@ -8,7 +8,16 @@ priv const INNER: f32 = 268.0
 priv const TOP: f32 = 52.0
 pub const PROMPT_Y: f32 = 78.0
 priv const STRIP: f32 = 104.0
-priv const LABEL: f32 = 108.0
+priv const LABEL: f32 = 104.0
+/// The picture starts level with the prompt, and its label ends level with the big button.
+priv const ABOVE: f32 = 26.0
+/// Between a heading and what it is for.
+priv const NEAR: f32 = 8.0
+/// The controls that stand beside their name instead of under it.
+priv const SIDE_W: f32 = 128.0
+priv const SIDE_H: f32 = 28.0
+/// Around the words of an idea.
+priv const AROUND: f32 = 5.0
 /// Wide enough for the longest of `IDEAS`.
 priv const IDEA_W: f32 = 412.0
 
@@ -34,27 +43,30 @@ priv struct Colors {
     accent: ui.Color
     accent_hover: ui.Color
     accent_press: ui.Color
-    picked: ui.Color
-    on_picked: ui.Color
+    on_accent: ui.Color
+    /// The big button while there is nothing for it to do.
+    asleep: ui.Color
+    on_asleep: ui.Color
     alarm: ui.Color
 }
 
 priv fn rgb(hex: u32, a: f32) -> ui.Color { ui.Color.from_rgb(hex, a) }
 
+/// The reds of the icon. What went wrong is amber, or it would look like one more button.
 priv fn colors(dark: bool) -> Colors {
     if dark {
         Colors {
-            ink: rgb(0xF2F2F4, 1.0), muted: rgb(0xA9A9B2, 1.0), line: rgb(0xFFFFFF, 0.05), edge: rgb(0xFFFFFF, 0.14), rail: rgb(0xFFFFFF, 0.05), track: rgb(0x000000, 0.28), field: rgb(0x000000, 0.35), raised: rgb(0xFFFFFF, 0.018)
+            ink: rgb(0xF2F2F4, 1.0), muted: rgb(0xA9A9B2, 1.0), line: rgb(0xFFFFFF, 0.02), edge: rgb(0xFFFFFF, 0.14), rail: rgb(0x000000, 0.5), track: rgb(0x000000, 0.35), field: rgb(0x000000, 0.35), raised: rgb(0xFFFFFF, 0.018)
             hover: rgb(0xFFFFFF, 0.04), press: rgb(0xFFFFFF, 0.08)
-            accent: rgb(0x2553D9, 1.0), accent_hover: rgb(0x3563E9, 1.0), accent_press: rgb(0x1C44B8, 1.0)
-            picked: rgb(0x4C78FF, 0.20), on_picked: rgb(0xFFFFFF, 1.0), alarm: rgb(0xFF9A8F, 1.0)
+            accent: rgb(0xBE2A22, 1.0), accent_hover: rgb(0xD23A30, 1.0), accent_press: rgb(0x9C1F1A, 1.0)
+            on_accent: rgb(0xFFFFFF, 1.0), asleep: rgb(0xBE2A22, 0.12), on_asleep: rgb(0xFFFFFF, 0.3), alarm: rgb(0xFFB35C, 1.0)
         }
     } else {
         Colors {
             ink: rgb(0x1B1B20, 1.0), muted: rgb(0x5C5C66, 1.0), line: rgb(0xA8A8AE, 1.0), edge: rgb(0x84848C, 1.0), rail: rgb(0x000000, 0.18), track: rgb(0x000000, 0.07), field: rgb(0xFFFFFF, 0.82), raised: rgb(0xFFFFFF, 0.75)
             hover: rgb(0x000000, 0.06), press: rgb(0x000000, 0.11)
-            accent: rgb(0x002FA7, 1.0), accent_hover: rgb(0x0A3FC4, 1.0), accent_press: rgb(0x002380, 1.0)
-            picked: rgb(0x002FA7, 0.11), on_picked: rgb(0x002FA7, 1.0), alarm: rgb(0xB3261E, 1.0)
+            accent: rgb(0xAE231C, 1.0), accent_hover: rgb(0xC43128, 1.0), accent_press: rgb(0x8A1A15, 1.0)
+            on_accent: rgb(0xFFFFFF, 1.0), asleep: rgb(0x000000, 0.09), on_asleep: rgb(0x000000, 0.36), alarm: rgb(0x8A4B00, 1.0)
         }
     }
 }
@@ -80,10 +92,10 @@ priv fn button(mut v: ui.View<Msg>, key: str, label: str, w: ui.Sizing, h: f32, 
 /// `n` equal cells of which one is picked.
 priv fn cell_style(mut v: ui.View<Msg>, on: bool, c: Colors) -> ui.StyleId {
     v.style(ui.Style {
-        bg: .Some(if on { c.picked } else { ui.Color.clear() }), hover_bg: .Some(if on { c.picked } else { c.hover }), pressed_bg: .Some(if on { c.picked } else { c.press })
+        bg: .Some(if on { c.accent } else { ui.Color.clear() }), hover_bg: .Some(if on { c.accent } else { c.hover }), pressed_bg: .Some(if on { c.accent } else { c.press })
         // The picked cell keeps its color, so a rim shows where the keyboard is.
-        border: .Some(ui.Color.clear()), border_w: 1.5, hover_border: .Some(ui.Color.clear()), pressed_border: .Some(if on { c.on_picked } else { ui.Color.clear() })
-        radius: 7.0, color: .Some(if on { c.on_picked } else { c.ink }), font: ui.Font.aligned(12.0, if on { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }, .Center)
+        border: .Some(ui.Color.clear()), border_w: 1.5, hover_border: .Some(ui.Color.clear()), pressed_border: .Some(if on { c.on_accent } else { ui.Color.clear() })
+        radius: 7.0, color: .Some(if on { c.on_accent } else { c.ink }), font: ui.Font.aligned(12.0, if on { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }, .Center)
     })
 }
 
@@ -94,7 +106,7 @@ pub fn model_note(s: State, model: bloodflux.Model) -> str {
     if s.model == model && s.ready != .Some(model) && s.trouble is .None {
         return if s.busy is .Some(b) && b.model != model { "For the next one" } else { "Loading…" }
     }
-    match model { .Klein => "Fastest", .ZImage => "Better photos and text" }
+    match model { .Klein => "Fastest", .ZImage => "Photos and text" }
 }
 
 priv fn models(mut v: ui.View<Msg>, s: State, c: Colors) {
@@ -105,9 +117,9 @@ priv fn models(mut v: ui.View<Msg>, s: State, c: Colors) {
             let st = cell_style(mut v, on, c)
             let note = model_note(s, model)
             v.col(model.name(), ui.Box { style: st, h: .Fixed { pt: 44.0 }, gap: 3.0, align: .Center, justify: .Center }) { mut v =>
-                write(mut v, "name", model.name(), 12.0, if on { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }, if on { c.on_picked } else { c.ink })
+                write(mut v, "name", model.name(), 12.0, if on { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }, if on { c.on_accent } else { c.ink })
                 v.decorative()
-                write(mut v, "note", note, 11.0, ui.FACE_REGULAR, if on { c.on_picked } else { c.muted })
+                write(mut v, "note", note, 11.0, ui.FACE_REGULAR, if on { c.on_accent } else { c.muted })
                 v.decorative()
             }
             v.on_click(.PickModel { model })
@@ -125,7 +137,7 @@ priv fn shapes(mut v: ui.View<Msg>, s: State, c: Colors) {
             let on = s.shape == shape
             let (a, b) = shape.ratio()
             let st = cell_style(mut v, on, c)
-            let ink = if on { c.on_picked } else { c.ink }
+            let ink = if on { c.on_accent } else { c.ink }
             v.col_ix(i, ui.Box { style: st, h: .Fixed { pt: 52.0 }, gap: 5.0, align: .Center, justify: .Center }) { mut v =>
                 v.col("frame", ui.Box { w: .Fixed { pt: 20.0 }, h: .Fixed { pt: 20.0 }, align: .Center, justify: .Center }) { mut v =>
                     let most = std.num.max(a, b).to_f32()
@@ -155,43 +167,54 @@ priv fn scales(mut v: ui.View<Msg>, s: State, c: Colors) {
     }
 }
 
+priv fn nudge(mut v: ui.View<Msg>, key: str, sign: str, c: Colors, move msg: Msg) {
+    let st = v.style(ui.Style { bg: .Some(c.raised), hover_bg: .Some(c.hover), pressed_bg: .Some(c.press), color: .Some(c.ink), radius: 5.0, font: ui.Font.aligned(14.0, ui.FACE_MEDIUM, .Center) })
+    v.button_box(key, sign, .Fixed { pt: 32.0 }, .Fixed { pt: SIDE_H - 4.0 }, st, move msg)
+}
+
 priv fn stepper(mut v: ui.View<Msg>, s: State, c: Colors) {
     let best = s.model.steps()
-    v.row("steps", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+    v.row("steps", ui.Box { h: .Fixed { pt: SIDE_H }, gap: 6.0, align: .Center }) { mut v =>
         heading(mut v, "Steps", c)
         write(mut v, "why", if s.steps < best { "faster, rougher" } else if s.steps > best { "slower" } else { "$best works best" }, 12.0, ui.FACE_REGULAR, c.muted)
         v.spacer("push", .Fill, .Fixed { pt: 1.0 })
-        button(mut v, "fewer", "−", .Fixed { pt: 28.0 }, 26.0, c, .Steps { by: -1 })
-        v.describe_label("Fewer steps")
-        let n = v.style(ui.Style { font: ui.Font.aligned(13.0, ui.FACE_SEMIBOLD, .Center), color: .Some(c.ink) })
-        v.text_box("count", "${s.steps}", .Fixed { pt: 22.0 }, .Hug, n)
-        button(mut v, "more", "+", .Fixed { pt: 28.0 }, 26.0, c, .Steps { by: 1 })
-        v.describe_label("More steps")
+        let track = v.style(ui.Style { bg: .Some(c.track), radius: 7.0, pad: ui.Insets.xy(2.0, 2.0) })
+        v.row("stepper", ui.Box { style: track, w: .Fixed { pt: SIDE_W }, h: .Fixed { pt: SIDE_H }, align: .Center }) { mut v =>
+            nudge(mut v, "fewer", "−", c, .Steps { by: -1 })
+            v.describe_label("Fewer steps")
+            let n = v.style(ui.Style { font: ui.Font.aligned(13.0, ui.FACE_SEMIBOLD, .Center), color: .Some(c.ink) })
+            v.text_box("count", "${s.steps}", .Fill, .Hug, n)
+            nudge(mut v, "more", "+", c, .Steps { by: 1 })
+            v.describe_label("More steps")
+        }
     }
 }
 
 priv fn seeds(mut v: ui.View<Msg>, s: State, c: Colors) {
     v.col("seeds", ui.Box { gap: 8.0 }) { mut v =>
-        v.row("row", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+        v.row("row", ui.Box { h: .Fixed { pt: SIDE_H }, gap: 6.0, align: .Center }) { mut v =>
             heading(mut v, "Seed", c)
             v.spacer("push", .Fill, .Fixed { pt: 1.0 })
             let st = v.style(ui.Style { bg: .Some(c.field), border: .Some(c.line), border_w: 1.0, radius: 7.0, pad: ui.Insets.xy(8.0, 0.0), font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(if s.seed.value.is_empty() { c.muted } else { c.ink }) })
             // An empty field shows its name, which is just what an empty seed means.
-            v.text_field("seed", "Random", s.seed, ui.FieldSpec { w: .Fixed { pt: 128.0 }, h: .Fixed { pt: 26.0 }, style: st }) { move change => .Seed { change } }
+            v.text_field("seed", "Random", s.seed, ui.FieldSpec { w: .Fixed { pt: SIDE_W }, h: .Fixed { pt: SIDE_H }, style: st }) { move change => .Seed { change } }
             v.describe_label("Seed, empty for random")
         }
-        v.row("hold", ui.Box { gap: 7.0, align: .Center, h: .Fixed { pt: 22.0 } }) { mut v =>
-            let on = s.hold
-            let box = v.style(ui.Style { bg: .Some(if on { c.accent } else { c.field }), border: .Some(if on { c.accent } else { c.edge }), border_w: 1.0, radius: 4.5 })
-            v.col("box", ui.Box { style: box, w: .Fixed { pt: 16.0 }, h: .Fixed { pt: 16.0 }, align: .Center, justify: .Center }) { mut v =>
-                if on { v.system_symbol("tick", "checkmark", 12.0, 9.5, 3, .Color { color: ui.Color.from_rgb(0xFFFFFF, 1.0) }) }
+        v.row("under", ui.Box {}) { mut v =>
+            v.spacer("push", .Fill, .Fixed { pt: 1.0 })
+            v.row("hold", ui.Box { w: .Fixed { pt: SIDE_W }, h: .Fixed { pt: 20.0 }, gap: 7.0, align: .Center }) { mut v =>
+                let on = s.hold
+                let box = v.style(ui.Style { bg: .Some(if on { c.accent } else { c.field }), border: .Some(if on { c.accent } else { c.edge }), border_w: 1.0, radius: 4.5 })
+                v.col("box", ui.Box { style: box, w: .Fixed { pt: 16.0 }, h: .Fixed { pt: 16.0 }, align: .Center, justify: .Center }) { mut v =>
+                    if on { v.system_symbol("tick", "checkmark", 12.0, 9.5, 3, .Color { color: c.on_accent }) }
+                }
+                write(mut v, "say", "Keep this seed", 12.0, ui.FACE_REGULAR, c.ink)
+                v.decorative()
             }
-            write(mut v, "say", "Keep this seed", 12.0, ui.FACE_REGULAR, c.ink)
-            v.decorative()
+            v.on_click(.Hold)
+            v.describe_label("Keep this seed")
+            v.describe_switch(s.hold)
         }
-        v.on_click(.Hold)
-        v.describe_label("Keep this seed")
-        v.describe_switch(s.hold)
     }
 }
 
@@ -223,47 +246,63 @@ priv fn progress_words(s: State) -> str {
     if b.done == b.steps { "Finishing…" } else { "${b.model.name()}, step ${b.done + 1} of ${b.steps}" }
 }
 
+/// The red for thin lines: on black it has to be a little lighter.
+priv fn bright(s: State, c: Colors) -> ui.Color { if s.dark { c.accent_hover } else { c.accent } }
+
 /// A thin bar, filled up to `share` of its length.
 priv fn rail(mut v: ui.View<Msg>, s: State, c: Colors, share: f32) {
     let back = v.style(ui.Style { bg: .Some(c.rail), radius: 1.5 })
     v.stack("rail", ui.Box { style: back, h: .Fixed { pt: 3.0 } }) { mut v =>
-        let bar = v.style(ui.Style { bg: .Some(if s.dark { c.on_picked } else { c.accent }), radius: 1.5 })
+        let bar = v.style(ui.Style { bg: .Some(bright(s, c)), radius: 1.5 })
         v.rect("bar", ui.Box { style: bar, w: .Fixed { pt: INNER * share }, h: .Fixed { pt: 3.0 } })
         v.spring_size()
     }
     v.decorative()
 }
 
-/// The one button that does what comes next. Blue only when there is something to do.
+/// The one button that does what comes next. Bright only when there is something to do.
 priv fn main_button(mut v: ui.View<Msg>, key: str, label: str, able: bool, c: Colors, move msg: Msg) {
     let st = v.style(ui.Style {
-        bg: .Some(if able { c.accent } else { c.track }), hover_bg: .Some(if able { c.accent_hover } else { c.track }), pressed_bg: .Some(if able { c.accent_press } else { c.track })
-        color: .Some(if able { ui.Color.from_rgb(0xFFFFFF, 1.0) } else { c.muted }), radius: 9.0, font: ui.Font.aligned(14.0, ui.FACE_SEMIBOLD, .Center)
+        bg: .Some(if able { c.accent } else { c.asleep }), hover_bg: .Some(if able { c.accent_hover } else { c.asleep }), pressed_bg: .Some(if able { c.accent_press } else { c.asleep })
+        color: .Some(if able { c.on_accent } else { c.on_asleep }), radius: 9.0, font: ui.Font.aligned(14.0, ui.FACE_SEMIBOLD, .Center)
     })
     v.button_box(key, label, .Fill, .Fixed { pt: 36.0 }, st, move msg)
 }
 
+/// The logo and the name, beside the window's buttons.
+priv fn brand(mut v: ui.View<Msg>, s: State, c: Colors) {
+    v.row("brand", ui.Box { h: .Fixed { pt: TOP }, gap: 8.0, align: .Center, pad: ui.Insets { left: 76.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+        if !s.logo.is_none() {
+            v.image("logo", ui.Size { w: 24.0, h: 24.0 }, s.logo)
+            v.decorative()
+        }
+        write(mut v, "name", "BloodFlux", 14.0, ui.FACE_SEMIBOLD, c.ink)
+    }
+}
+
 priv fn sidebar(mut v: ui.View<Msg>, s: State, c: Colors, prompt_h: f32) {
-    v.col("sidebar", ui.Box { w: .Fixed { pt: SIDEBAR }, h: .Fill, pad: ui.Insets { left: EDGE, top: PROMPT_Y - 24.0, right: EDGE, bottom: EDGE } }) { mut v =>
+    v.col("sidebar", ui.Box { w: .Fixed { pt: SIDEBAR }, h: .Fill, pad: ui.Insets { left: EDGE, top: 0.0, right: EDGE, bottom: EDGE } }) { mut v =>
+        brand(mut v, s, c)
+        v.spacer("a", .Fill, .Fixed { pt: PROMPT_Y - NEAR - 15.0 - TOP })
         heading(mut v, "Prompt", c)
-        v.spacer("a", .Fill, .Fixed { pt: 24.0 - 15.0 })
+        v.spacer("b", .Fill, .Fixed { pt: NEAR })
         // The text view of `mac.blood` lies exactly over this.
         let paper = v.style(ui.Style { bg: .Some(c.field), border: .Some(c.line), border_w: 1.0, radius: 9.0, pad: ui.Insets { left: 10.0, top: 10.5, right: 10.0, bottom: 9.0 } })
         v.col("paper", ui.Box { style: paper, h: .Fixed { pt: prompt_h } }) { mut v =>
             if s.typed.is_empty() { write(mut v, "hint", "Describe a picture", 14.0, ui.FACE_REGULAR, c.muted) }
         }
         v.decorative()
-        v.spacer("b", .Fill, .Fixed { pt: 20.0 })
-        v.col("choices", ui.Box { gap: 18.0 }) { mut v =>
-            v.col("model", ui.Box { gap: 6.0 }) { mut v =>
+        v.spacer("c", .Fill, .Fixed { pt: 20.0 })
+        v.col("choices", ui.Box { gap: 20.0 }) { mut v =>
+            v.col("model", ui.Box { gap: NEAR }) { mut v =>
                 heading(mut v, "Model", c)
                 models(mut v, s, c)
             }
-            v.col("shape", ui.Box { gap: 6.0 }) { mut v =>
+            v.col("shape", ui.Box { gap: NEAR }) { mut v =>
                 heading(mut v, "Shape", c)
                 shapes(mut v, s, c)
             }
-            v.col("size", ui.Box { gap: 6.0 }) { mut v =>
+            v.col("size", ui.Box { gap: NEAR }) { mut v =>
                 let (w, h) = size_of(s.shape, s.scale)
                 v.row("title", ui.Box { gap: 6.0, align: .Baseline }) { mut v =>
                     heading(mut v, "Size", c)
@@ -272,8 +311,10 @@ priv fn sidebar(mut v: ui.View<Msg>, s: State, c: Colors, prompt_h: f32) {
                 }
                 scales(mut v, s, c)
             }
-            stepper(mut v, s, c)
-            seeds(mut v, s, c)
+            v.col("beside", ui.Box { gap: NEAR }) { mut v =>
+                stepper(mut v, s, c)
+                seeds(mut v, s, c)
+            }
         }
         v.spacer("rest", .Fill, .Fill)
         v.col("go", ui.Box { gap: 8.0 }) { mut v =>
@@ -359,7 +400,9 @@ priv fn actions(mut v: ui.View<Msg>, s: State, c: Colors) {
     }
 }
 
-priv fn wall(mut v: ui.View<Msg>, s: State, c: Colors, room_w: f32, room_h: f32) {
+/// The picture hangs in the middle of the canvas, thumbnails or not (`strip_w` is what they take on the right),
+/// and moves left only as far as a wide one has to.
+priv fn wall(mut v: ui.View<Msg>, s: State, c: Colors, room_w: f32, room_h: f32, strip_w: f32) {
     let piece = s.shown
     // After New the canvas is for the next picture, even while the last one is being called off.
     let busy: Option<Busy> = if s.fresh { .None } else { s.busy }
@@ -368,14 +411,16 @@ priv fn wall(mut v: ui.View<Msg>, s: State, c: Colors, room_w: f32, room_h: f32)
     // A cover changes its shape before your eyes; a picture has the one it has.
     let (across, down) = (v.spring("across", w.to_f32(), motion.SETTLE), v.spring("down", h.to_f32(), motion.SETTLE))
     let bare = s.layers.is_empty()
-    let size = fit(if bare { across } else { w.to_f32() }, if bare { down } else { h.to_f32() }, room_w - 96.0, room_h - LABEL - 24.0)
+    let size = fit(if bare { across } else { w.to_f32() }, if bare { down } else { h.to_f32() }, room_w - 96.0, room_h - ABOVE - LABEL - EDGE)
     let second = v.spring("second", if model is .ZImage { 1.0 } else { 0.0 }, motion.REFLOW)
     let soft = v.spring("soft", if piece is .None && busy is .None { 0.0 } else { 1.0 }, motion.REFLOW)
     // The label starts at the picture's left edge and may run on past its right one.
     let idle = piece is .None && s.busy is .None
-    let extra = std.num.clamp(if idle { IDEA_W } else { 360.0f32 } - size.w, 0.0f32, std.num.max((room_w - size.w) / 2.0 - 8.0, 0.0f32))
+    let ideal = idle && s.has(s.model)
+    let left = std.num.clamp(room_w - size.w - 32.0, 0.0f32, strip_w)
+    let extra = std.num.clamp(if idle { IDEA_W } else { 360.0f32 } - size.w, 0.0f32, std.num.max((room_w - left - size.w) / 2.0 - 8.0, 0.0f32))
     let wide = size.w + extra
-    v.col("wall", ui.Box { w: .Fixed { pt: room_w }, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+    v.col("wall", ui.Box { w: .Fixed { pt: room_w }, h: .Fill, align: .Center, justify: .Center, pad: ui.Insets { left, top: ABOVE, right: 0.0, bottom: EDGE } }) { mut v =>
         let canvas = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(paint_of(model), 1.0)), shadow_blur: if s.dark { 34.0 } else { 22.0 }, shadow_dy: if s.dark { 14.0 } else { 5.0 }, shadow_alpha: if s.dark { 0.6 } else { 0.2 }, radius: 2.0 })
         v.stack("canvas", ui.Box { style: canvas, w: .Fixed { pt: size.w }, h: .Fixed { pt: size.h } }) { mut v =>
             covers(mut v, s, size, second, soft)
@@ -391,14 +436,15 @@ priv fn wall(mut v: ui.View<Msg>, s: State, c: Colors, room_w: f32, room_h: f32)
             }
         }
         v.describe_image(match piece { .Some(ix) => s.pieces[ix].order.prompt.clone(), .None => "Empty canvas" })
-        v.col("label", ui.Box { w: .Fixed { pt: wide + extra }, h: .Fixed { pt: LABEL }, gap: if idle { 1.0 } else { 2.0 }, pad: ui.Insets { left: extra, top: 18.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+        // It starts as much before the picture as the ideas have room around them to light up in.
+        v.col("label", ui.Box { w: .Fixed { pt: wide + extra + 2.0 * AROUND }, h: .Fixed { pt: LABEL }, gap: if idle { 1.0 } else { 2.0 }, pad: ui.Insets { left: extra + if ideal { 0.0 } else { AROUND }, top: 17.0, right: 0.0, bottom: 0.0 } }) { mut v =>
             if piece is .Some(ix) {
                 let p = s.pieces[ix]
                 title(mut v, cut(p.order.prompt, (wide / 3.6).to_u64()), c.ink)
                 write(mut v, "facts", "${p.order.model.name()}   ${p.w} × ${p.h}   seed ${p.order.seed}   ${p.order.steps} step${if p.order.steps == 1 { "" } else { "s" }}   ${bloodflux.short(p.seconds)}\u{A0}s", 12.0, ui.FACE_REGULAR, c.muted)
             } else if busy is .Some(_) {
                 title(mut v, cut(s.painting, (wide / 3.6).to_u64()), c.muted)
-            } else if idle && s.has(s.model) { ideas(mut v, c, wide) } else if idle {
+            } else if ideal { ideas(mut v, c, wide) } else if idle {
                 title(mut v, "Download ${s.model.name()} to paint with it", c.ink)
                 write(mut v, "how", "Once, from Hugging Face. Other tools can share the files. Apache 2.0.", 12.0, ui.FACE_REGULAR, c.muted)
             }
@@ -413,10 +459,10 @@ priv fn title(mut v: ui.View<Msg>, text: str, color: ui.Color) {
 }
 
 priv fn ideas(mut v: ui.View<Msg>, c: Colors, wide: f32) {
-    write(mut v, "try", "Click an idea to paint it", 12.0, ui.FACE_SEMIBOLD, c.muted)
+    v.row("try", ui.Box { pad: ui.Insets.xy(AROUND, 0.0) }) { mut v => write(mut v, "say", "Click an idea to paint it", 12.0, ui.FACE_SEMIBOLD, c.muted) }
     v.spacer("gap", .Fill, .Fixed { pt: 3.0 })
     for i in 0..IDEAS.len() {
-        let st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(c.hover), pressed_bg: .Some(c.press), radius: 5.0, pad: ui.Insets { left: 5.0, top: 0.0, right: 7.0, bottom: 0.0 } })
+        let st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(c.hover), pressed_bg: .Some(c.press), radius: 5.0, pad: ui.Insets { left: AROUND, top: 0.0, right: AROUND + 2.0, bottom: 0.0 } })
         v.row_ix(i, ui.Box { style: st, w: .Hug, h: .Fixed { pt: 22.0 }, gap: 6.0, align: .Center }) { mut v =>
             v.system_symbol("brush", "paintbrush.pointed", 14.0, 11.0, 1, .Color { color: c.muted })
             v.decorative()
@@ -430,9 +476,9 @@ priv fn ideas(mut v: ui.View<Msg>, c: Colors, wide: f32) {
 
 /// This session's pictures, newest first.
 priv fn strip(mut v: ui.View<Msg>, s: State, c: Colors) {
-    v.scroll("strip", ui.Box { w: .Fixed { pt: STRIP }, h: .Fill, pad: ui.Insets { left: 8.0, top: 0.0, right: 12.0, bottom: EDGE } }) { mut v =>
-        // A scroll does not center what is in it.
-        v.col("pictures", ui.Box { w: .Fixed { pt: STRIP - 20.0 }, gap: 10.0, align: .Center }) { mut v =>
+    v.scroll("strip", ui.Box { w: .Fixed { pt: STRIP }, h: .Fill, pad: ui.Insets { left: 8.0, top: ABOVE - 4.0, right: EDGE, bottom: EDGE } }) { mut v =>
+        // They end level with the last button above them.
+        v.col("pictures", ui.Box { w: .Fixed { pt: STRIP - 8.0 - EDGE }, gap: 10.0, align: .End }) { mut v =>
             let n = s.pieces.len()
             // Which model made which only matters once there are two.
             let mixed = false
@@ -454,7 +500,8 @@ priv fn strip(mut v: ui.View<Msg>, s: State, c: Colors) {
 priv fn thumb(mut v: ui.View<Msg>, s: State, c: Colors, ix: u64) {
     let p = s.pieces[ix]
     let on = s.shown == .Some(ix)
-    let ring = v.style(ui.Style { border: .Some(if on { c.on_picked } else { ui.Color.clear() }), hover_border: .Some(if on { c.on_picked } else { c.line }), border_w: 2.0, radius: 7.0 })
+    let mark = bright(s, c)
+    let ring = v.style(ui.Style { border: .Some(if on { mark } else { ui.Color.clear() }), hover_border: .Some(if on { mark } else { c.line }), border_w: 2.0, radius: 7.0 })
     let size = ui.Size { w: p.thumb_w.to_f32() * 0.4, h: p.thumb_h.to_f32() * 0.4 }
     v.col("ring", ui.Box { style: ring, w: .Fixed { pt: size.w + 8.0 }, h: .Fixed { pt: size.h + 8.0 }, align: .Center, justify: .Center }) { mut v =>
         let st = v.style(ui.Style { radius: 3.0 })
@@ -486,7 +533,7 @@ pub fn draw(_id: ui.app.Main, s: State, mut v: ui.View<Msg>) {
         v.col("gallery", ui.Box { w: .Fixed { pt: room }, h: .Fill }) { mut v =>
             actions(mut v, s, c)
             v.row("below", ui.Box { h: .Fill }) { mut v =>
-                wall(mut v, s, c, room - strip_w, h - TOP)
+                wall(mut v, s, c, room - strip_w, h - TOP, strip_w)
                 if !s.pieces.is_empty() { strip(mut v, s, c) }
             }
         }

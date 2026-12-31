@@ -118,7 +118,7 @@ test "older and newer stop at the ends, and settings come back" {
 }
 
 test "what a byte means survives the pipe" {
-    for k in [Knock.News, .Typed, .Here, .Leave, .Theme, .New, .Paint, .Stop, .Save, .Copy, .Reuse, .Older, .Newer, .Prompt, .Klein, .ZImage, .Get] {
+    for k in [Knock.News, .Typed, .Here, .Leave, .Theme, .New, .Paint, .Stop, .Save, .Copy, .Reuse, .Older, .Newer, .Prompt, .Klein, .ZImage, .Get, .Home, .Problem, .Sponsor] {
         assert Knock.of(k.code()) == k
     }
 }
@@ -139,7 +139,7 @@ test "each model comes with its own number of steps" {
 
 test "the picker says what a model is doing" {
     let s = State { pipe: 0, typed: "a pond" }
-    assert model_note(s, .Klein) == "Loading…" && model_note(s, .ZImage) == "Better photos and text"
+    assert model_note(s, .Klein) == "Loading…" && model_note(s, .ZImage) == "Photos and text"
     s.ready = .Some(.Klein)
     assert model_note(s, .Klein) == "Fastest"
     after(mut s, [.Paint, .PickModel { model: .ZImage }])
@@ -148,7 +148,7 @@ test "the picker says what a model is doing" {
     assert model_note(s, .ZImage) == "Loading…"
     // A model that is not there does not go on loading.
     s.trouble = .Some("no such file")
-    assert model_note(s, .ZImage) == "Better photos and text"
+    assert model_note(s, .ZImage) == "Photos and text"
 }
 
 test "New clears the prompt, the seed and the canvas, and keeps the rest" {

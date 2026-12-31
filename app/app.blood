@@ -32,6 +32,11 @@ priv fn add_menus(hub: Id) -> Option<Menus> needs { Mac } {
         Entry { name: bloodflux.Model.ZImage.name(), key: "2", code: .ZImage }
         Entry { name: "Download", key: "d", code: .Get }
     ])
+    let _ = add_menu(hub, "Help", 7, [
+        Entry { name: "BloodFlux on GitHub", code: .Home }
+        Entry { name: "Report a Problem…", code: .Problem }
+        Entry { name: "Sponsor BloodFlux", code: .Sponsor, apart: true }
+    ])
     if file.len() < 3 || picture.len() < 5 || model.len() < 3 { return .None }
     .Some(Menus { fresh: file[0], get: model[2], paint: picture[0], stop: picture[1], save: file[1], copy: file[2], reuse: picture[2], older: picture[3], newer: picture[4], models: [model[0], model[1]] })
 }
@@ -78,10 +83,10 @@ priv fn hang_last(mut s: State, mut r: ui.app.Runner<ui.app.Main, Msg>) needs { 
     if s.pieces.is_empty() { take_down(mut s, mut r) } else { hang(mut s, mut r, s.pieces.len() - 1) }
 }
 
-/// One of the covers that come with the app. Without its file the canvas stays plain.
-priv fn cover(mut r: ui.app.Runner<ui.app.Main, Msg>, name: str) -> ui.ImageId needs { ui.WindowHost, Mac, std.sys.Fs } {
+/// A picture that comes with the app; nothing if its file is not there.
+priv fn own_picture(mut r: ui.app.Runner<ui.app.Main, Msg>, name: str) -> ui.ImageId needs { ui.WindowHost, Mac, std.sys.Fs } {
     let id = ui.ImageId.none()
-    let bytes = std.sys.Fs.read("${resource_folder()}/covers/$name.jpg") catch { std.sys.IoError { .. } => return id }
+    let bytes = std.sys.Fs.read("${resource_folder()}/$name") catch { std.sys.IoError { .. } => return id }
     let .Ok(p) = try image.decode(bytes, image.Caps {}) else { return id }
     let _ = r.with_window(ui.app.MAIN) { mut w => id = w.upload_image(p.pixels, p.w.to_u64(), p.h.to_u64()) }
     id
@@ -164,6 +169,13 @@ priv fn copy(s: State, ix: u64) -> str needs { ui.desktop.Host } {
     "Copied"
 }
 
+priv const HOME: str = "https://github.com/CyrisXD/bloodflux"
+
+/// Opens a page in the browser.
+priv fn visit(mut s: State, page: str) needs { ui.desktop.Host } {
+    ui.desktop.open_url(page) catch { e => s.trouble = .Some("The page did not open: ${reason(e)}") }
+}
+
 /// Everything the window asked for that needs more than its own state.
 priv fn grant(mut s: State, mut r: ui.app.Runner<ui.app.Main, Msg>, d: Desk, prompt: Prompt) needs { ui.WindowHost, ui.desktop.Host, Mac, std.sys.Fs } {
     let codes: [u8; 64] = [0; 64]
@@ -216,6 +228,9 @@ priv fn grant(mut s: State, mut r: ui.app.Runner<ui.app.Main, Msg>, d: Desk, pro
                             .Klein => .Some(.PickModel { model: .Klein })
                             .ZImage => .Some(.PickModel { model: .ZImage })
                             .Get => .Some(.Get)
+                            .Home => { visit(mut s, HOME); .None }
+                            .Problem => { visit(mut s, "$HOME/issues"); .None }
+                            .Sponsor => { visit(mut s, "https://github.com/sponsors/CyrisXD"); .None }
                         }
                         if msg is .Some(m) { let _ = r.send(mut s, ui.app.MAIN, m, update) }
                     }
@@ -241,9 +256,10 @@ priv fn run(d: Desk, pipe: i32) -> u8 needs { ui.WindowHost, ui.desktop.Host, Ma
             let .Some(prompt) = Prompt.open(hub, 16.0, PROMPT_Y.to_f64(), 268.0, 146.0) else { return 1 }
             let .Some(menus) = add_menus(hub) else { return 1 }
             extras = .Some((prompt, menus))
+            s.logo = own_picture(mut r, "logo.png")
             for model in bloodflux.MODELS {
                 let name = match model { .Klein => "klein", .ZImage => "z-image" }
-                s.covers[place(model)] = Cover { sharp: cover(mut r, name), soft: cover(mut r, "$name-soft") }
+                s.covers[place(model)] = Cover { sharp: own_picture(mut r, "covers/$name.jpg"), soft: own_picture(mut r, "covers/$name-soft.jpg") }
             }
             r.invalidate(ui.app.MAIN)
         }

@@ -68,6 +68,9 @@ pub shareable extern service Mac {
     @objc("replaceCharactersInRange:withString:") fn replace(v: Id, move at: Span, to: Id)
     @objc("didChangeText") fn changed(v: Id)
     @objc("setFont:") fn set_font(v: Id, f: Id)
+    @objc_class("NSColor") fn color_class() -> Id
+    @objc("colorWithSRGBRed:green:blue:alpha:") fn color(cls: Id, red: f64, green: f64, blue: f64, alpha: f64) -> Id
+    @objc("setInsertionPointColor:") fn set_cursor(v: Id, c: Id)
     @objc_class("NSFont") fn font_class() -> Id
     @objc("systemFontOfSize:") fn system_font(cls: Id, pt: f64) -> Id
     @objc("setAutohidesScrollers:") fn hide_scroller(v: Id, on: bool)
@@ -86,6 +89,7 @@ pub shareable extern service Mac {
     @objc("setTitle:") fn set_title(o: Id, s: Id)
     @objc("insertItem:atIndex:") fn insert_item(m: Id, item: Id, at: i64)
     @objc("addItem:") fn add_item(m: Id, item: Id)
+    @objc("separatorItem") fn separator(cls: Id) -> Id
     @objc("setAutoenablesItems:") fn set_auto_enable(m: Id, on: bool)
     @objc("setEnabled:") fn set_enabled(item: Id, on: bool)
     @objc("setState:") fn set_tick(item: Id, on: i64)
@@ -100,9 +104,9 @@ pub shareable extern service Mac {
 
 /// What a byte in the pipe says happened.
 @derive(Copy, Eq)
-pub enum Knock { News, Typed, Here, Leave, Theme, New, Paint, Stop, Save, Copy, Reuse, Older, Newer, Prompt, Klein, ZImage, Get }
+pub enum Knock { News, Typed, Here, Leave, Theme, New, Paint, Stop, Save, Copy, Reuse, Older, Newer, Prompt, Klein, ZImage, Get, Home, Problem, Sponsor }
 
-const KNOCKS: [Knock; 17] = [.News, .Typed, .Here, .Leave, .Theme, .New, .Paint, .Stop, .Save, .Copy, .Reuse, .Older, .Newer, .Prompt, .Klein, .ZImage, .Get]
+const KNOCKS: [Knock; 20] = [.News, .Typed, .Here, .Leave, .Theme, .New, .Paint, .Stop, .Save, .Copy, .Reuse, .Older, .Newer, .Prompt, .Klein, .ZImage, .Get, .Home, .Problem, .Sponsor]
 
 pub fn Knock.code(k: Knock) -> u8 {
     for i in 0..KNOCKS.len() { if KNOCKS[i] == k { return i.to_u8() } }
@@ -158,8 +162,8 @@ pub fn make_hub(pipe: i32) -> Option<Id> needs { Mac } {
     .Some(hub)
 }
 
-/// One entry of a menu; `code` goes to the pipe when it is picked.
-pub struct Entry { name: str, key: str = "", mods: u64 = COMMAND, code: Knock }
+/// One entry of a menu; `code` goes to the pipe when it is picked. A line sets it `apart` from those above.
+pub struct Entry { name: str, key: str = "", mods: u64 = COMMAND, code: Knock, apart: bool = false }
 
 pub const COMMAND: u64 = 1 << 20
 pub const SHIFT: u64 = 1 << 17
@@ -173,6 +177,7 @@ pub fn add_menu(hub: Id, title: str, at: i64, entries: [Entry]) -> Vec<Id> needs
     // This program says itself what can be picked.
     Mac.set_auto_enable(menu, false)
     for e in entries {
+        if e.apart { Mac.add_item(menu, Mac.separator(Mac.item_class())) }
         let item = Mac.make(Mac.item_class())
         Mac.set_title(item, words(e.name))
         Mac.set_key(item, words(e.key))
@@ -212,6 +217,7 @@ pub fn Prompt.open(hub: Id, x: f64, y: f64, w: f64, h: f64) -> Option<Prompt> ne
     Mac.set_undo(view, true)
     Mac.set_inset(view, Extent { w: 5.0, h: 9.0 })
     Mac.set_font(view, Mac.system_font(Mac.font_class(), 14.0))
+    Mac.set_cursor(view, Mac.color(Mac.color_class(), 0.82, 0.23, 0.19, 1.0))
     Mac.set_label(view, words("Prompt"))
     Mac.add_view(root, scroll)
     Mac.listen(Mac.center(Mac.center_class()), hub, Mac.selector(c"typed:"), words("NSTextDidChangeNotification"), .Some(view))
