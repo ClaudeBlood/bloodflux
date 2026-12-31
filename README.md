@@ -17,8 +17,8 @@ only Mac it has run on so far: others are untested, and most will be slower ([wh
 
 There is no ready-made app to download yet; you build it, which takes seconds. You need:
 
-- a Mac with Apple Silicon and macOS 26. Painting takes 10 GB of memory with klein and 13 GB with Z-Image, so 16 GB in all
-  is tight
+- a Mac with Apple Silicon and macOS 26. Painting takes 13 GB of memory with klein and 17 GB with Z-Image ([more](#memory)),
+  so a Mac with 16 GB in all is tight for klein and likely too small for Z-Image. That has not been tried
 - [Blood](https://github.com/anomalyco/blood#install) 0.0.26
 - Apple's command line tools (`xcode-select --install`)
 
@@ -35,8 +35,8 @@ blood build bloodflux.main -o bloodflux    # builds the command
 
 | | made by | license | steps | download | memory while painting |
 |---|---|---|---|---|---|
-| [FLUX.2 klein 4B](https://huggingface.co/black-forest-labs/FLUX.2-klein-4B) | Black Forest Labs | Apache 2.0 | 4 | 16.0 GB | 10 GB |
-| [Z-Image Turbo](https://huggingface.co/Tongyi-MAI/Z-Image-Turbo) | Tongyi, Alibaba | Apache 2.0 | 8 | 32.8 GB | 13 GB |
+| [FLUX.2 klein 4B](https://huggingface.co/black-forest-labs/FLUX.2-klein-4B) | Black Forest Labs | Apache 2.0 | 4 | 16.0 GB | 13 GB |
+| [Z-Image Turbo](https://huggingface.co/Tongyi-MAI/Z-Image-Turbo) | Tongyi, Alibaba | Apache 2.0 | 8 | 32.8 GB | 17 GB |
 
 Pick a model in the app and press Download, or add `--download` to the command. No account is needed. A download can be
 stopped and goes on later from where it was, and every file is checked against the one that was published.
@@ -95,6 +95,34 @@ Z-Image's own settings; mflux's command uses another one.
 
 It has only been run on an M5 Max so far. Other Macs with Apple Silicon and macOS 26 are untested, and will have a smaller
 lead or none: the matrix hardware in the GPU that BloodFlux leans on came with the M5.
+
+## Memory
+
+The most memory each program held while painting one 1024 x 1024 picture, on the same Mac:
+
+| | BloodFlux | mflux, 16-bit | mflux, 8-bit | mflux, 8-bit, `--low-ram` |
+|---|---|---|---|---|
+| FLUX.2 klein | **12.9 GB** | 29.6 GB | 29.5 GB | 14.8 GB |
+| Z-Image Turbo | **16.8 GB** | 42.7 GB | 42.7 GB | 27.8 GB |
+
+This is the *peak memory footprint* that macOS's own `/usr/bin/time -l` reports, GPU memory included, with one program
+running at a time. More pictures in one run change nothing for BloodFlux. mflux without `--low-ram` then grows to 38 to 40 GB
+with klein and 54 to 57 GB with Z-Image.
+
+Both load the same model files, and what stays loaded is no smaller in BloodFlux: about 10 GB for klein, against 9 GB in
+mflux's 8-bit mode. The difference is in what comes on top:
+
+- MLX, which mflux is built on, keeps memory it is done with, to use it again. That is most of the gap with klein and almost
+  half of it with Z-Image. This Mac has 128 GB; on one with less, MLX should keep less. BloodFlux sets aside what a picture
+  needs once, and uses the same memory for every step.
+- Turning the finished numbers into pixels takes mflux about 10 GB for a moment, and BloodFlux 2 GB. `--low-ram` does it in
+  tiles.
+- With Z-Image, mflux 0.19.0 also seems to hold on to the 32-bit originals of the weights while it paints. With its weights
+  settled in memory first (`mx.eval(model.parameters())`), the most it used at once fell from 36 to 18 GB, not counting what
+  MLX keeps, at about the same speed.
+
+For a single picture, mflux also drops the text model once it has read the description. BloodFlux keeps everything loaded for
+the next one.
 
 ## Working on it
 
