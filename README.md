@@ -15,10 +15,15 @@ only Mac it has run on so far: others are untested, and most will be slower ([wh
 
 ## Get it
 
-There is no ready-made app to download yet; you build it, which takes seconds. You need:
+Download the app or the command from the [latest release](https://github.com/CyrisXD/bloodflux/releases/latest) and unzip it.
 
-- a Mac with Apple Silicon and macOS 26. Painting takes 13 GB of memory with klein and 17 GB with Z-Image ([more](#memory)),
-  so a Mac with 16 GB in all is tight for klein and likely too small for Z-Image. That has not been tried
+You need a Mac with Apple Silicon and macOS 26. Painting takes 13 GB of memory with klein and 17 GB with Z-Image
+([more](#memory)), so a Mac with 16 GB in all is tight for klein and likely too small for Z-Image. That has not been tried.
+
+### Or build it
+
+That takes seconds. You need:
+
 - [Blood](https://github.com/anomalyco/blood#install) 0.0.26
 - Apple's command line tools (`xcode-select --install`)
 
@@ -139,7 +144,8 @@ blood check && blood lint
   they are and where, `download.blood` gets them, and `unix.blood` calls curl for it and checks what came.
 - `app/` is the window: `app.blood` runs it, `state.blood` is what it knows and how that changes, `look.blood` how it is
   drawn, `order.blood` the shapes and sizes, `studio.blood` the threads that paint and download, `mac.blood` the calls to
-  macOS. `icon/` holds the icon as Icon Composer keeps it, and what Xcode made of it.
+  macOS. `icon/` holds the icon as Icon Composer keeps it, and what Xcode made of it. `covers/` holds what the empty canvas
+  shows, painted by the models themselves. `release.sh` makes the downloads of a release.
 - `check/` compares every stage with mflux, number by number, and times the two.
 
   ```sh
@@ -148,9 +154,14 @@ blood check && blood lint
   ./check-it MODEL_FOLDER /tmp/dump net     # or text, or pic; with a z for Z-Image
   ```
 
+## Support BloodFlux
+
+BloodFlux is free and open source. If you like it, you can [sponsor me on GitHub](https://github.com/sponsors/CyrisXD).
+
 ## License
 
 MIT, see [LICENSE](LICENSE). The layout and the running softmax of the attention kernel follow MLX, also MIT, see
-[LICENSE-MLX](LICENSE-MLX). The models have their own licenses, linked above.
+[LICENSE-MLX](LICENSE-MLX). The app and the command contain parts of Blood, see [licenses/blood](licenses/blood). The models
+have their own licenses, linked above.
 
 This is an independent project. It is not made or endorsed by Black Forest Labs, Alibaba or Apple.
