@@ -8,12 +8,12 @@ priv const INNER: f32 = 268.0
 priv const TOP: f32 = 52.0
 pub const PROMPT_Y: f32 = 78.0
 priv const STRIP: f32 = 104.0
-priv const LABEL: f32 = 104.0
+priv const LABEL: f32 = 108.0
 /// Wide enough for the longest of `IDEAS`.
-priv const IDEA_W: f32 = 400.0
+priv const IDEA_W: f32 = 412.0
 
-/// The empty canvas has the color that starts like the model's name: International Klein Blue, or
-/// Zinnober, which is German for vermilion.
+/// Each model's color starts like its name: International Klein Blue, or Zinnober, which is German for
+/// vermilion. The model's cover is all in that color, and the canvas under it too.
 priv fn paint_of(m: bloodflux.Model) -> u32 { match m { .Klein => 0x002FA7, .ZImage => 0xD23B22 } }
 
 @derive(Copy)
@@ -297,9 +297,33 @@ priv fn sidebar(mut v: ui.View<Msg>, s: State, c: Colors, prompt_h: f32) {
 }
 
 /// The biggest `w` by `h` shape that fits, no bigger than the picture's own pixels.
-priv fn fit(w: u64, h: u64, room_w: f32, room_h: f32) -> ui.Size {
-    let k = std.num.min(std.num.min(room_w / w.to_f32(), room_h / h.to_f32()), 1.0f32)
-    ui.Size { w: std.f32.round(w.to_f32() * k), h: std.f32.round(h.to_f32() * k) }
+priv fn fit(w: f32, h: f32, room_w: f32, room_h: f32) -> ui.Size {
+    let k = std.num.min(std.num.min(room_w / w, room_h / h), 1.0f32)
+    ui.Size { w: std.f32.round(w * k), h: std.f32.round(h * k) }
+}
+
+/// One square picture over the whole canvas, its middle in the canvas's middle.
+priv fn cover_all(mut v: ui.View<Msg>, key: str, size: ui.Size, picture: ui.ImageId, opacity: f32) {
+    if picture.is_none() || opacity <= 0.0 { return }
+    let side = std.num.max(size.w, size.h)
+    // A stack puts everything at its top left. Drawing at twice the size laid out, away from the right
+    // point, moves the picture up or left by just what sticks out.
+    let st = v.style(ui.Style { opacity, scale: 2.0, anchor_x: (side - size.w) / side, anchor_y: (side - size.h) / side })
+    v.image_styled(key, ui.Size { w: side / 2.0, h: side / 2.0 }, picture, st)
+    v.decorative()
+}
+
+/// What `model` painted, for the empty canvas; out of focus once a picture is on its way (`soft` is 1).
+priv fn covers(mut v: ui.View<Msg>, s: State, size: ui.Size, second: f32, soft: f32) {
+    let clip = v.style(ui.Style { clip_children: true, radius: 2.0 })
+    v.stack("covers", ui.Box { style: clip, w: .Fixed { pt: size.w }, h: .Fixed { pt: size.h } }) { mut v =>
+        // All of the second model's cover lies over the first one's, so one fades into the other.
+        if soft < 1.0 { cover_all(mut v, "first", size, s.covers[0].sharp, 1.0) }
+        cover_all(mut v, "first soft", size, s.covers[0].soft, soft)
+        if soft < 1.0 { cover_all(mut v, "second", size, s.covers[1].sharp, second) }
+        cover_all(mut v, "second soft", size, s.covers[1].soft, soft * second)
+    }
+    v.decorative()
 }
 
 /// `s` on one line, and if it is long only its first words, about `most` bytes of them.
@@ -341,7 +365,12 @@ priv fn wall(mut v: ui.View<Msg>, s: State, c: Colors, room_w: f32, room_h: f32)
     let busy: Option<Busy> = if s.fresh { .None } else { s.busy }
     let model = if piece is .Some(ix) { s.pieces[ix].order.model } else if busy is .Some(b) { b.model } else { s.model }
     let (w, h) = if piece is .Some(ix) { (s.pieces[ix].w, s.pieces[ix].h) } else if busy is .Some(b) { (b.w, b.h) } else { size_of(s.shape, s.scale) }
-    let size = fit(w, h, room_w - 96.0, room_h - LABEL - 24.0)
+    // A cover changes its shape before your eyes; a picture has the one it has.
+    let (across, down) = (v.spring("across", w.to_f32(), motion.SETTLE), v.spring("down", h.to_f32(), motion.SETTLE))
+    let bare = s.layers.is_empty()
+    let size = fit(if bare { across } else { w.to_f32() }, if bare { down } else { h.to_f32() }, room_w - 96.0, room_h - LABEL - 24.0)
+    let second = v.spring("second", if model is .ZImage { 1.0 } else { 0.0 }, motion.REFLOW)
+    let soft = v.spring("soft", if piece is .None && busy is .None { 0.0 } else { 1.0 }, motion.REFLOW)
     // The label starts at the picture's left edge and may run on past its right one.
     let idle = piece is .None && s.busy is .None
     let extra = std.num.clamp(if idle { IDEA_W } else { 360.0f32 } - size.w, 0.0f32, std.num.max((room_w - size.w) / 2.0 - 8.0, 0.0f32))
@@ -349,9 +378,10 @@ priv fn wall(mut v: ui.View<Msg>, s: State, c: Colors, room_w: f32, room_h: f32)
     v.col("wall", ui.Box { w: .Fixed { pt: room_w }, h: .Fill, align: .Center, justify: .Center }) { mut v =>
         let canvas = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(paint_of(model), 1.0)), shadow_blur: if s.dark { 34.0 } else { 22.0 }, shadow_dy: if s.dark { 14.0 } else { 5.0 }, shadow_alpha: if s.dark { 0.6 } else { 0.2 }, radius: 2.0 })
         v.stack("canvas", ui.Box { style: canvas, w: .Fixed { pt: size.w }, h: .Fixed { pt: size.h } }) { mut v =>
-            // Like the name on a tin of paint: it says whose color this is, until there is a picture.
+            covers(mut v, s, size, second, soft)
+            // Goes with the sample: what comes next is not one.
             v.col("tin", ui.Box { w: .Fixed { pt: size.w }, h: .Fixed { pt: size.h }, justify: .End, pad: ui.Insets.xy(16.0, 14.0) }) { mut v =>
-                write(mut v, "whose", model.name(), 13.0, ui.FACE_SEMIBOLD, ui.Color.from_rgb(0xFFFFFF, 1.0))
+                write(mut v, "whose", "Sample by ${model.name()}", 13.0, ui.FACE_SEMIBOLD, ui.Color.from_rgb(0xFFFFFF, 1.0 - soft))
                 v.decorative()
             }
             for l in s.layers {
@@ -383,7 +413,8 @@ priv fn title(mut v: ui.View<Msg>, text: str, color: ui.Color) {
 }
 
 priv fn ideas(mut v: ui.View<Msg>, c: Colors, wide: f32) {
-    write(mut v, "try", "Click one to paint it", 12.0, ui.FACE_SEMIBOLD, c.muted)
+    write(mut v, "try", "Click an idea to paint it", 12.0, ui.FACE_SEMIBOLD, c.muted)
+    v.spacer("gap", .Fill, .Fixed { pt: 3.0 })
     for i in 0..IDEAS.len() {
         let st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(c.hover), pressed_bg: .Some(c.press), radius: 5.0, pad: ui.Insets { left: 5.0, top: 0.0, right: 7.0, bottom: 0.0 } })
         v.row_ix(i, ui.Box { style: st, w: .Hug, h: .Fixed { pt: 22.0 }, gap: 6.0, align: .Center }) { mut v =>

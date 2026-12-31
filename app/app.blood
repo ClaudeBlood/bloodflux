@@ -78,6 +78,15 @@ priv fn hang_last(mut s: State, mut r: ui.app.Runner<ui.app.Main, Msg>) needs { 
     if s.pieces.is_empty() { take_down(mut s, mut r) } else { hang(mut s, mut r, s.pieces.len() - 1) }
 }
 
+/// One of the covers that come with the app. Without its file the canvas stays plain.
+priv fn cover(mut r: ui.app.Runner<ui.app.Main, Msg>, name: str) -> ui.ImageId needs { ui.WindowHost, Mac, std.sys.Fs } {
+    let id = ui.ImageId.none()
+    let bytes = std.sys.Fs.read("${resource_folder()}/covers/$name.jpg") catch { std.sys.IoError { .. } => return id }
+    let .Ok(p) = try image.decode(bytes, image.Caps {}) else { return id }
+    let _ = r.with_window(ui.app.MAIN) { mut w => id = w.upload_image(p.pixels, p.w.to_u64(), p.h.to_u64()) }
+    id
+}
+
 /// Looks at what is still to download.
 priv fn count(mut s: State, hub: str) needs { std.sys.Fs } {
     for i in 0..bloodflux.MODELS.len() { s.left[i] = bloodflux.MODELS[i].left(hub) }
@@ -232,6 +241,11 @@ priv fn run(d: Desk, pipe: i32) -> u8 needs { ui.WindowHost, ui.desktop.Host, Ma
             let .Some(prompt) = Prompt.open(hub, 16.0, PROMPT_Y.to_f64(), 268.0, 146.0) else { return 1 }
             let .Some(menus) = add_menus(hub) else { return 1 }
             extras = .Some((prompt, menus))
+            for model in bloodflux.MODELS {
+                let name = match model { .Klein => "klein", .ZImage => "z-image" }
+                s.covers[place(model)] = Cover { sharp: cover(mut r, name), soft: cover(mut r, "$name-soft") }
+            }
+            r.invalidate(ui.app.MAIN)
         }
         if extras is .Some((prompt, menus)) {
             grant(mut s, mut r, d, prompt)

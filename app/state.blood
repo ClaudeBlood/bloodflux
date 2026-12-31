@@ -26,6 +26,10 @@ pub struct Fetching { model: bloodflux.Model, share: f32 = 0.0, words: str = "St
 @derive(Copy)
 pub struct Layer { key: u64, image: ui.ImageId }
 
+/// What the empty canvas shows for a model: a picture that model painted, and the same one dim and out of focus.
+@derive(Copy)
+pub struct Cover { sharp: ui.ImageId = ui.ImageId.none(), soft: ui.ImageId = ui.ImageId.none() }
+
 /// Things only the main loop can do, between two turns of the window.
 pub enum Wish {
     Send { order: Order }
@@ -108,6 +112,8 @@ pub struct State {
     /// The canvas was cleared with New, so what was still being painted then stays off it.
     fresh: bool = false
     layers: Vec<Layer> = []
+    /// One for each of `bloodflux.MODELS`.
+    covers: [Cover; 2] = [Cover {}, Cover {}]
     wishes: Vec<Wish> = []
     orders: u64 = 0
     layer_key: u64 = 0

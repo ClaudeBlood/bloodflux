@@ -37,6 +37,9 @@ pub shareable extern service Mac {
     @objc_class("NSString") fn string_class() -> Id
     @objc("stringWithUTF8String:") fn string(cls: Id, s: std.ffi.CStr) -> Id
     @objc("UTF8String") fn utf8(s: Id) -> std.ffi.CStr
+    @objc_class("NSBundle") fn bundle_class() -> Id
+    @objc("mainBundle") fn main_bundle(cls: Id) -> Id
+    @objc("resourcePath") fn resources(b: Id) -> Option<Id>
     @objc_class("NSApplication") fn app_class() -> Id
     @objc("sharedApplication") fn app(cls: Id) -> Id
     @objc("windows") fn windows(app: Id) -> Id
@@ -253,6 +256,12 @@ pub fn Prompt.enter(p: Prompt) needs { Mac } { let _ = Mac.focus(p.window, p.vie
 
 /// Gives the keyboard to the rest of the window.
 pub fn Prompt.leave(p: Prompt) needs { Mac } { let _ = Mac.focus(p.window, p.rest) }
+
+/// Folder of the files that come with the app.
+pub fn resource_folder() -> str needs { Mac } {
+    let .Some(path) = Mac.resources(Mac.main_bundle(Mac.bundle_class())) else { return "" }
+    Mac.utf8(path).to_str() ?? ""
+}
 
 pub fn system_is_dark() -> bool needs { Mac } {
     let name = Mac.name_of(Mac.appearance(Mac.app(Mac.app_class())))
