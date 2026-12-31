@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 178" width="760" height="178" role="img" aria-label="Seconds per 1024 by 1024 picture. FLUX.2 klein: BloodFlux 2.0, mflux 3.5. Z-Image Turbo: BloodFlux 5.3, mflux 17.6." font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="14">
+<text x="4" y="38" fill="#1F2328" font-weight="600">FLUX.2 klein</text>
+<text x="200" y="27" fill="#1F2328" font-weight="600" text-anchor="end">BloodFlux</text>
+<path d="M212 12h52.8q4 0 4 4v12q0 4 -4 4h-52.8z" fill="#C43128"/>
+<text x="277.8" y="27" fill="#1F2328" font-weight="600">2.0 s</text>
+<text x="200" y="49" fill="#59636E" font-weight="400" text-anchor="end">mflux</text>
+<path d="M212 34h95.4q4 0 4 4v12q0 4 -4 4h-95.4z" fill="#8C959F"/>
+<text x="320.4" y="49" fill="#59636E" font-weight="400">3.5 s</text>
+<text x="4" y="112" fill="#1F2328" font-weight="600">Z-Image Turbo</text>
+<text x="200" y="101" fill="#1F2328" font-weight="600" text-anchor="end">BloodFlux</text>
+<path d="M212 86h146.6q4 0 4 4v12q0 4 -4 4h-146.6z" fill="#C43128"/>
+<text x="371.6" y="101" fill="#1F2328" font-weight="600">5.3 s</text>
+<text x="200" y="123" fill="#59636E" font-weight="400" text-anchor="end">mflux</text>
+<path d="M212 108h496.0q4 0 4 4v12q0 4 -4 4h-496.0z" fill="#8C959F"/>
+<text x="721.0" y="123" fill="#59636E" font-weight="400">17.6 s</text>
+<path d="M211.5 6V140" stroke="#D1D9E0"/>
+<text x="212" y="168" fill="#59636E" font-size="12">Seconds per 1024 × 1024 picture on an M5 Max. Shorter is better.</text></svg>
