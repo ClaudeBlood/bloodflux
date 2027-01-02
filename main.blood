@@ -4,7 +4,7 @@ namespace bloodflux
 /// Paints a picture from a description, on this Mac's GPU.
 @derive(cli.Command)
 struct Options {
-    /// What to paint; without it, one description per line is read from standard input (with --memory lean, all of them before the first picture)
+    /// What to paint; without it, one description per line is read from standard input (with --memory lean, those that came in together are painted together)
     @cli.Command(positional: true)
     prompt: Option<str>
     /// Where to save the picture; with several, they get numbers
@@ -95,24 +95,30 @@ priv fn next_line(mut left: std.bytes.Bytes) -> Option<str> {
     .None
 }
 
-/// All lines of standard input that are not blank.
-fn read_lines() -> Vec<str> needs { std.sys.Stdio } fails { std.sys.IoError } {
-    let (left, out) = (std.bytes.Bytes.new(), Vec<str>.new())
-    while std.sys.Stdio.read_in(mut left)? > 0 {}
-    left.push_byte('\n')
-    while next_line(mut left) is .Some(line) { out.push(line) }
+/// The lines of standard input that are not blank and have come in so far: waits for at least one, unless
+/// the input has `ended`. Empty only at the end.
+fn lines_so_far(mut left: std.bytes.Bytes, mut ended: bool) -> Vec<str> needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let out: Vec<str> = []
+    while out.is_empty() && !ended {
+        let more = std.sys.Stdio.read_in(mut left)?
+        // The last line may lack its line break.
+        if more == 0 {
+            ended = true
+            if !left.is_empty() { left.push_byte('\n') }
+        }
+        while next_line(mut left) is .Some(line) { out.push(line) }
+    }
     out
 }
 
-/// Paints `prompts` with only the text model in memory, and then only what paints.
-priv fn paint_lean(o: Options, model: Model, at: Place, steps: u64, out: str, prompts: [str]) needs { std.sys.Host, Mtl, Disk, std.tasks.Tasks } fails { Trouble, std.sys.IoError } {
-    if prompts.is_empty() { return }
-    let g = Gpu.open(KERNELS)?
-    let n: u64 = 0
-    while n < prompts.len() {
+/// Paints `prompts` with only the text model in memory, and then only what paints. `n` counts the pictures.
+priv fn paint_lean(mut g: Gpu, o: Options, model: Model, at: Place, steps: u64, out: str, prompts: [str], mut n: u64) needs { std.sys.Host, Mtl, Disk, std.tasks.Tasks } fails { Trouble, std.sys.IoError } {
+    let done: u64 = 0
+    while done < prompts.len() {
         let from = seconds()
-        let words = read_all(mut g, model, at, prompts[n..std.num.min(n + PROMPTS_AT_ONCE, prompts.len())])?
+        let words = read_all(mut g, model, at, prompts[done..std.num.min(done + PROMPTS_AT_ONCE, prompts.len())])?
         defer free_words(g, words)
+        done += words.len()
         let read = seconds()
         let brush = Brush.open(mut g, model, at, o.width, o.height)?
         defer brush.close(mut g)
@@ -145,8 +151,17 @@ priv fn work(o: Options) needs { std.sys.Host, Mtl, Disk, Unix, std.tasks.Tasks 
     if lean {
         let why = if o.memory is .Some(_) { "as asked" } else { "as the GPU of this Mac has room for ${gigabytes(room)}; --memory full loads all of it" }
         std.sys.Stdio.eprintln("lean: one part of the model in memory at a time, $why")
-        let prompts: Vec<str> = match o.prompt { .Some(p) => [p.clone()], .None => read_lines()? }
-        paint_lean(o, model, at, steps, out, prompts)?
+        let g = Gpu.open(KERNELS)?
+        let n: u64 = 0
+        if o.prompt is .Some(p) { paint_lean(mut g, o, model, at, steps, out, [p.clone()], mut n)?; return }
+        // Each model is loaded once for all the lines that have come in, so lines that come one by one cost a
+        // load each, and lines that come together share one.
+        let (left, ended) = (std.bytes.Bytes.new(), false)
+        loop {
+            let prompts = lines_so_far(mut left, mut ended)?
+            if prompts.is_empty() { break }
+            paint_lean(mut g, o, model, at, steps, out, prompts, mut n)?
+        }
         return
     }
     let from = seconds()

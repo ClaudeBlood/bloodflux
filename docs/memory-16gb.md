@@ -14,8 +14,10 @@ It does this by itself when the GPU's room is under 16 GB for klein or 21 GB for
 other. The steps are the same code either way, so the same description and seed should give the same picture. The app always
 keeps everything loaded.
 
-With descriptions on standard input, lean reads **all lines before the first picture**. Typing them one by one and seeing each
-picture before the next needs `--memory full`.
+With descriptions on standard input, lean paints the lines that have come in so far, up to 32 with one load of each model,
+and then waits for more. A file or a script that writes many lines at once shares the loads. Lines typed one by one each
+get their own, about half a second each here with the model in the disk cache, more from a slow disk; `--memory full` keeps
+everything loaded instead.
 
 ## The most memory in each stage
 

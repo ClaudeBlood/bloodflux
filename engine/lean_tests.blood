@@ -217,10 +217,11 @@ test "lean: a model that loads only halfway leaves no memory behind" {
 }
 
 test "lean: chosen by the GPU's room, unless told" {
-    // What macOS says on Macs with 16, 24 and 128 GB.
-    assert is_lean(.None, .Klein, 11_453_251_584)? && !is_lean(.None, .Klein, 17_179_869_184)? && !is_lean(.None, .Klein, 115_448_725_504)?
+    // What macOS says on Macs with 16, 24, 32 and 128 GB.
+    let (m16, m24, m32, m128) = (11_453_251_584u64, 17_179_869_184u64, 22_906_492_245u64, 115_448_725_504u64)
+    assert is_lean(.None, .Klein, m16)? && !is_lean(.None, .Klein, m24)? && !is_lean(.None, .Klein, m32)? && !is_lean(.None, .Klein, m128)?
     // Z-Image takes more, so a Mac with 24 GB paints it the lean way too.
-    assert is_lean(.None, .ZImage, 11_453_251_584)? && is_lean(.None, .ZImage, 17_179_869_184)? && !is_lean(.None, .ZImage, 115_448_725_504)?
+    assert is_lean(.None, .ZImage, m16)? && is_lean(.None, .ZImage, m24)? && !is_lean(.None, .ZImage, m32)? && !is_lean(.None, .ZImage, m128)?
     // No GPU at all is for `Gpu.open` to complain about.
     assert !is_lean(.None, .Klein, 0)?
     assert is_lean(.Some("lean"), .Klein, 115_448_725_504)? && !is_lean(.Some("full"), .ZImage, 11_453_251_584)?
@@ -228,12 +229,16 @@ test "lean: chosen by the GPU's room, unless told" {
     assert why == "--memory is lean or full, not small"
 }
 
-test "lean: all descriptions are read before the first picture" {
+test "lean: descriptions that came in together are taken together" {
     provide { std.sys.Stdio.Capture } {
         std.sys.Stdio.CaptureControl.feed_text("a red fox\n\n   \n  a blue é \r\nno line break")
-        assert read_lines()? == ["a red fox", "a blue é", "no line break"]
-        assert std.sys.Stdio.CaptureControl.stdin_left() == 0
-        assert read_lines()?.is_empty()
+        let (left, ended) = (std.bytes.Bytes.new(), false)
+        assert lines_so_far(mut left, mut ended)? == ["a red fox", "a blue é"]
+        assert std.sys.Stdio.CaptureControl.stdin_left() == 0 && !ended
+        // A last line without its line break waits for the end of the input.
+        assert lines_so_far(mut left, mut ended)? == ["no line break"]
+        assert lines_so_far(mut left, mut ended)?.is_empty()
+        assert ended
     }
 }
 
