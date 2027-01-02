@@ -253,8 +253,11 @@ pub fn Decoder.end(d: Decoder, mut g: Gpu, e: Easel) needs { Mtl } fails { Troub
 
 /// Latents to pixels.
 pub fn Decoder.run(d: Decoder, mut g: Gpu, e: Easel, latents: Buf) needs { Mtl } fails { Trouble } {
-    // The speed so far is that of 8-bit layers; convolutions may be much slower.
+    // The speed so far is that of 8-bit layers; convolutions may be much slower. Afterwards the layers
+    // go on at their own speed, or the guess would grow with every picture.
+    let layers = g.pace
     g.pace *= 4.0
+    defer g.pace = layers
     d.begin(mut g, e, latents)?
     d.middle(mut g, e)?
     for i in 0..4 { d.level(mut g, e, i)? }

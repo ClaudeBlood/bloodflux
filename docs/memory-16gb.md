@@ -10,7 +10,7 @@ memory at a time:
    drawing step and freed when the picture is done.
 3. With more than 32 descriptions, free it all and go back to 1.
 
-It does this by itself when the GPU's room is under 16 GB, and says so. `--memory lean` and `--memory full` force one or the
+It does this by itself when the GPU's room is under 16 GB for klein or 21 GB for Z-Image (so a 24 GB Mac paints Z-Image lean), and says so. `--memory lean` and `--memory full` force one or the
 other. The steps are the same code either way, so the same description and seed should give the same picture. The app always
 keeps everything loaded.
 

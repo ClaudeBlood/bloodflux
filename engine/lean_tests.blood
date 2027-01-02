@@ -218,11 +218,13 @@ test "lean: a model that loads only halfway leaves no memory behind" {
 
 test "lean: chosen by the GPU's room, unless told" {
     // What macOS says on Macs with 16, 24 and 128 GB.
-    assert is_lean(.None, 11_453_251_584)? && !is_lean(.None, 17_179_869_184)? && !is_lean(.None, 115_448_725_504)?
+    assert is_lean(.None, .Klein, 11_453_251_584)? && !is_lean(.None, .Klein, 17_179_869_184)? && !is_lean(.None, .Klein, 115_448_725_504)?
+    // Z-Image takes more, so a Mac with 24 GB paints it the lean way too.
+    assert is_lean(.None, .ZImage, 11_453_251_584)? && is_lean(.None, .ZImage, 17_179_869_184)? && !is_lean(.None, .ZImage, 115_448_725_504)?
     // No GPU at all is for `Gpu.open` to complain about.
-    assert !is_lean(.None, 0)?
-    assert is_lean(.Some("lean"), 115_448_725_504)? && !is_lean(.Some("full"), 11_453_251_584)?
-    let why = try { let _ = is_lean(.Some("small"), 0)?; "" } catch { Trouble { why } => why }
+    assert !is_lean(.None, .Klein, 0)?
+    assert is_lean(.Some("lean"), .Klein, 115_448_725_504)? && !is_lean(.Some("full"), .ZImage, 11_453_251_584)?
+    let why = try { let _ = is_lean(.Some("small"), .Klein, 0)?; "" } catch { Trouble { why } => why }
     assert why == "--memory is lean or full, not small"
 }
 

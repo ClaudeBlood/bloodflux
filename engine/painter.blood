@@ -224,14 +224,16 @@ pub fn Painter.paint(mut p: Painter, prompt: str, seed: u64, steps: u64) -> (ima
 // The lean way, for Macs without room for a whole model: first the text model alone reads every prompt, then
 // the drawing model and the decoder paint them. Each step is the same as above, so the pictures are too.
 
-/// Below this much room for the GPU, `bloodflux` paints the lean way by itself. A Mac with 16 GB has 11.5.
-const LEAN_BELOW: u64 = 16_000_000_000
+/// Below this much room for the GPU, `bloodflux` paints `model` the lean way by itself: what the whole model
+/// takes at 1024 x 1024, and a quarter more. Klein takes 12.9 GB and Z-Image 16.8. A Mac with 16 GB has 11.5,
+/// one with 24 GB about 17.
+fn lean_below(model: Model) -> u64 { match model { .Klein => 16_000_000_000, .ZImage => 21_000_000_000 } }
 /// Prompts that are read before the first of them is painted. What is kept of each takes 16 MB.
 pub const PROMPTS_AT_ONCE: u64 = 32
 
-/// Whether to paint the lean way: as `word` says, or else by the `room` the GPU has.
-pub fn is_lean(word: Option<str>, room: u64) -> bool fails { Trouble } {
-    let .Some(w) = word else { return room > 0 && room < LEAN_BELOW }
+/// Whether to paint `model` the lean way: as `word` says, or else by the `room` the GPU has.
+pub fn is_lean(word: Option<str>, model: Model, room: u64) -> bool fails { Trouble } {
+    let .Some(w) = word else { return room > 0 && room < lean_below(model) }
     if w != "lean" && w != "full" { fail Trouble { why: "--memory is lean or full, not $w" } }
     w == "lean"
 }

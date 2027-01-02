@@ -139,7 +139,7 @@ priv fn work(o: Options) needs { std.sys.Host, Mtl, Disk, Unix, std.tasks.Tasks 
     if o.download && o.folder is .Some(_) { fail Trouble { why: "--download puts models where Hugging Face's tools do; leave out --folder" } }
     let out = o.out.clone() ?? "picture.png"
     let room = gpu_room()
-    let lean = is_lean(o.memory, room)?
+    let lean = is_lean(o.memory, model, room)?
     let at = place(o, model)?
     if o.download && o.prompt is .None { std.sys.Stdio.eprintln("${model.name()} is ready"); return }
     if lean {
